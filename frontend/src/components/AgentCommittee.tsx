@@ -96,7 +96,7 @@ export default function AgentCommittee({ committee }: AgentCommitteeProps) {
             <div>
               <div className="text-[10px] font-mono text-gray-400 flex items-center space-x-1">
                 <Target className="w-3 h-3 text-[#ff9900]" />
-                <span>12M TARGET PRICE</span>
+                <span>MODEL DCF VALUE</span>
               </div>
               <div className="text-xl font-bold font-mono text-white mt-0.5">
                 ${cio.targetPrice}
@@ -106,7 +106,7 @@ export default function AgentCommittee({ committee }: AgentCommitteeProps) {
             <div>
               <div className="text-[10px] font-mono text-gray-400 flex items-center space-x-1">
                 <Percent className="w-3 h-3 text-[#00ff66]" />
-                <span>EXP. RETURN</span>
+                <span>MODEL UPSIDE</span>
               </div>
               <div
                 className={`text-xl font-bold font-mono mt-0.5 ${

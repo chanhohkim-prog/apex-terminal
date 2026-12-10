@@ -1,10 +1,11 @@
+from contextlib import closing
 import sqlite3
 import os
 import json
 import time
 from typing import Dict, Any, List, Optional
 
-DB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "apex_terminal.db")
+DB_PATH = os.environ.get("APEX_DB_PATH") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "apex_terminal.db")
 
 def get_connection():
     conn = sqlite3.connect(DB_PATH)
@@ -82,209 +83,83 @@ def init_db():
         )
     """)
 
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS sourced_prices_v1 (
+            symbol TEXT, period TEXT, interval TEXT, fetched_at REAL NOT NULL,
+            payload TEXT NOT NULL, PRIMARY KEY (symbol, period, interval)
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS analysis_receipts_v1 (
+            analysis_id INTEGER PRIMARY KEY REFERENCES analysis_history(id)
+        )
+    """)
     conn.commit()
     conn.close()
 
-# Save/Load Ticker Bundle
-def save_bundle_to_db(bundle: Dict[str, Any]):
-    """Store or update ticker overview and OHLCV chart bars in SQLite."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    now = time.time()
-    
-    o = bundle["overview"]
-    cursor.execute("""
-        INSERT INTO ticker_overview (
-            symbol, name, sector, industry, current_price, previous_close,
-            day_high, day_low, fifty_two_week_high, fifty_two_week_low,
-            change, change_pct, market_cap, pe_ratio, forward_pe,
-            peg_ratio, beta, dividend_yield, target_mean_price,
-            recommendation_key, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(symbol) DO UPDATE SET
-            name=excluded.name, sector=excluded.sector, industry=excluded.industry,
-            current_price=excluded.current_price, previous_close=excluded.previous_close,
-            day_high=excluded.day_high, day_low=excluded.day_low,
-            fifty_two_week_high=excluded.fifty_two_week_high,
-            fifty_two_week_low=excluded.fifty_two_week_low,
-            change=excluded.change, change_pct=excluded.change_pct,
-            market_cap=excluded.market_cap, pe_ratio=excluded.pe_ratio,
-            forward_pe=excluded.forward_pe, peg_ratio=excluded.peg_ratio,
-            beta=excluded.beta, dividend_yield=excluded.dividend_yield,
-            target_mean_price=excluded.target_mean_price,
-            recommendation_key=excluded.recommendation_key,
-            updated_at=excluded.updated_at
-    """, (
-        o["symbol"], o["name"], o["sector"], o["industry"], o["currentPrice"], o["previousClose"],
-        o["dayHigh"], o["dayLow"], o["fiftyTwoWeekHigh"], o["fiftyTwoWeekLow"],
-        o["change"], o["changePct"], o["marketCap"], o["peRatio"], o["forwardPE"],
-        o["pegRatio"], o["beta"], o["dividendYield"], o["targetMeanPrice"],
-        o["recommendationKey"], now
-    ))
+def save_bundle_to_db(bundle, period, interval):
+    overview = bundle["overview"]
+    with closing(get_connection()) as conn, conn:
+        conn.execute("""
+            INSERT INTO sourced_prices_v1 VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(symbol, period, interval) DO UPDATE SET
+                fetched_at = excluded.fetched_at, payload = excluded.payload
+            WHERE excluded.fetched_at >= sourced_prices_v1.fetched_at
+        """, (overview["symbol"], period, interval, bundle["fetchedAt"],
+              json.dumps(bundle, allow_nan=False)))
 
-    # Bulk insert/replace OHLCV bars
-    bars = bundle.get("chartBars", [])
-    bar_rows = [
-        (o["symbol"], b["time"], b["open"], b["high"], b["low"], b["close"], b["volume"])
-        for b in bars
-    ]
-    cursor.executemany("""
-        INSERT INTO ohlcv_bars (symbol, date, open, high, low, close, volume)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(symbol, date) DO UPDATE SET
-            open=excluded.open, high=excluded.high, low=excluded.low,
-            close=excluded.close, volume=excluded.volume
-    """, bar_rows)
 
-    conn.commit()
-    conn.close()
+def get_bundle_from_db(symbol, period, interval):
+    with closing(get_connection()) as conn:
+        row = conn.execute("""
+            SELECT payload FROM sourced_prices_v1 WHERE symbol=? AND period=? AND interval=?
+        """, (symbol, period, interval)).fetchone()
+    return json.loads(row["payload"]) if row else None
 
-def get_bundle_from_db(symbol: str, max_age_seconds: int = 300) -> Optional[Dict[str, Any]]:
-    """Retrieve bundle from SQLite if fresh within max_age_seconds (default 5 min)."""
-    clean_sym = symbol.upper().strip()
-    conn = get_connection()
-    cursor = conn.cursor()
 
-    cursor.execute("SELECT * FROM ticker_overview WHERE symbol = ?", (clean_sym,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        return None
+def save_analysis_to_db(symbol, full_payload):
+    """Insert a completed verdict and its provenance receipt in the same transaction."""
+    if full_payload["analysisStatus"] != "complete" or full_payload["issues"]:
+        raise ValueError("Cannot save an incomplete opinion")
+    for source in ("listing", "prices", "financials", "news"):
+        if not full_payload["sources"][source]["source"]:
+            raise ValueError("Missing source")
+    cio = full_payload["committee"]["cio"]
+    with closing(get_connection()) as conn, conn:
+        row = conn.execute("""
+            INSERT INTO analysis_history (symbol, composite_score, recommendation, target_price,
+                expected_return, rsi, intrinsic_value, executive_summary, full_payload_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (symbol, cio["compositeScore"], cio["recommendation"], cio["targetPrice"],
+              cio["expectedReturn"], full_payload["technicalIndicators"]["rsi"],
+              full_payload["committee"]["fundamental"]["intrinsicValue"], cio["executiveSummary"],
+              json.dumps(full_payload, allow_nan=False), time.time()))
+        conn.execute("INSERT INTO analysis_receipts_v1 VALUES (?)", (row.lastrowid,))
 
-    age = time.time() - row["updated_at"]
-    if age > max_age_seconds:
-        conn.close()
-        return None # Stale, needs refresh
-
-    # Fetch bars
-    cursor.execute("""
-        SELECT date, open, high, low, close, volume
-        FROM ohlcv_bars
-        WHERE symbol = ?
-        ORDER BY date ASC
-    """, (clean_sym,))
-    bar_rows = cursor.fetchall()
-    conn.close()
-
-    if len(bar_rows) < 10:
-        return None
-
-    chart_bars = [
-        {
-            "time": r["date"],
-            "open": r["open"],
-            "high": r["high"],
-            "low": r["low"],
-            "close": r["close"],
-            "volume": r["volume"]
-        }
-        for r in bar_rows
-    ]
-
-    overview = {
-        "symbol": row["symbol"],
-        "name": row["name"],
-        "sector": row["sector"],
-        "industry": row["industry"],
-        "currentPrice": row["current_price"],
-        "previousClose": row["previous_close"],
-        "dayHigh": row["day_high"],
-        "dayLow": row["day_low"],
-        "fiftyTwoWeekHigh": row["fifty_two_week_high"],
-        "fiftyTwoWeekLow": row["fifty_two_week_low"],
-        "change": row["change"],
-        "changePct": row["change_pct"],
-        "marketCap": row["market_cap"],
-        "peRatio": row["pe_ratio"],
-        "forwardPE": row["forward_pe"],
-        "pegRatio": row["peg_ratio"],
-        "beta": row["beta"],
-        "dividendYield": row["dividend_yield"],
-        "targetMeanPrice": row["target_mean_price"],
-        "recommendationKey": row["recommendation_key"],
-        "isDbCached": True,
-        "cacheAgeSeconds": round(age, 1)
-    }
-
-    return {
-        "overview": overview,
-        "chartBars": chart_bars
-    }
-
-# Analysis History Log
-def save_analysis_to_db(symbol: str, full_payload: Dict[str, Any]):
-    """Log an AI committee analysis run into SQLite history."""
-    clean_sym = symbol.upper().strip()
-    conn = get_connection()
-    cursor = conn.cursor()
-
-    cio = full_payload.get("committee", {}).get("cio", {})
-    fund = full_payload.get("committee", {}).get("fundamental", {})
-    tech = full_payload.get("technicalIndicators", {})
-
-    cursor.execute("""
-        INSERT INTO analysis_history (
-            symbol, composite_score, recommendation, target_price,
-            expected_return, rsi, intrinsic_value, executive_summary,
-            full_payload_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        clean_sym,
-        cio.get("compositeScore", 50.0),
-        cio.get("recommendation", "HOLD"),
-        cio.get("targetPrice", 0.0),
-        cio.get("expectedReturn", 0.0),
-        tech.get("rsi", 50.0),
-        fund.get("intrinsicValue", 0.0),
-        cio.get("executiveSummary", ""),
-        json.dumps(full_payload),
-        time.time()
-    ))
-
-    conn.commit()
-    conn.close()
 
 def get_recent_analysis_history(symbol: Optional[str] = None, limit: int = 10) -> List[Dict[str, Any]]:
-    """Retrieve recent AI analysis logs."""
-    conn = get_connection()
-    cursor = conn.cursor()
+    with closing(get_connection()) as conn:
+        rows = conn.execute("""
+            SELECT h.id, h.symbol, h.created_at, h.composite_score, h.recommendation,
+                   h.target_price, h.expected_return, h.rsi, h.intrinsic_value, r.analysis_id
+            FROM analysis_history h LEFT JOIN analysis_receipts_v1 r
+            ON h.id = r.analysis_id WHERE (? IS NULL OR h.symbol = ?)
+            ORDER BY h.created_at DESC, h.id DESC LIMIT ?
+        """, (symbol.upper().strip() if symbol else None,
+              symbol.upper().strip() if symbol else None, min(200, max(1, limit)))).fetchall()
+    history = []
+    for row in rows:
+        verified = row["analysis_id"] is not None
+        item = {"id": row["id"], "symbol": row["symbol"], "createdAt": row["created_at"],
+                "timeFormatted": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["created_at"])),
+                "trustStatus": "sourced_inputs" if verified else "legacy_unverified"}
+        for key, column in (("score", "composite_score"), ("recommendation", "recommendation"),
+                            ("targetPrice", "target_price"), ("expectedReturn", "expected_return"),
+                            ("rsi", "rsi"), ("intrinsicValue", "intrinsic_value")):
+            item[key] = row[column] if verified else None
+        history.append(item)
+    return history
 
-    if symbol:
-        cursor.execute("""
-            SELECT id, symbol, composite_score, recommendation, target_price,
-                   expected_return, rsi, intrinsic_value, created_at
-            FROM analysis_history
-            WHERE symbol = ?
-            ORDER BY created_at DESC
-            LIMIT ?
-        """, (symbol.upper().strip(), limit))
-    else:
-        cursor.execute("""
-            SELECT id, symbol, composite_score, recommendation, target_price,
-                   expected_return, rsi, intrinsic_value, created_at
-            FROM analysis_history
-            ORDER BY created_at DESC
-            LIMIT ?
-        """, (limit,))
-
-    rows = cursor.fetchall()
-    conn.close()
-
-    return [
-        {
-            "id": r["id"],
-            "symbol": r["symbol"],
-            "score": r["composite_score"],
-            "recommendation": r["recommendation"],
-            "targetPrice": r["target_price"],
-            "expectedReturn": r["expected_return"],
-            "rsi": r["rsi"],
-            "intrinsicValue": r["intrinsic_value"],
-            "createdAt": r["created_at"],
-            "timeFormatted": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["created_at"]))
-        }
-        for r in rows
-    ]
 
 # Watchlist Management
 def toggle_watchlist_symbol(symbol: str) -> bool:

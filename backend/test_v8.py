@@ -1,7 +1,7 @@
 import time
 import requests
 
-def test_v8_fetch(symbol: str):
+def check_v8_fetch(symbol: str):
     t0 = time.time()
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=1y&interval=1d"
     headers = {
@@ -15,5 +15,6 @@ def test_v8_fetch(symbol: str):
     print(f"Symbol: {meta.get('symbol')}, Price: {meta.get('regularMarketPrice')}, PrevClose: {meta.get('chartPreviousClose')}")
     print(f"52W High: {meta.get('fiftyTwoWeekHigh')}, 52W Low: {meta.get('fiftyTwoWeekLow')}")
 
-test_v8_fetch("AAPL")
-test_v8_fetch("NVDA")
+if __name__ == "__main__":
+    check_v8_fetch("AAPL")
+    check_v8_fetch("NVDA")

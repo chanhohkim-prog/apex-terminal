@@ -22,6 +22,9 @@ def verify_ticker_consistency(symbol: str):
     tech = data["technicalIndicators"]
     fund = data["fundamentalMetrics"]
     committee = data["committee"]
+    if committee is None:
+        print("Opinion withheld:", data["issues"])
+        return False
     cio = committee["cio"]
 
     checks = []
@@ -49,7 +52,7 @@ def verify_ticker_consistency(symbol: str):
     # 3. 52주 최고/최저 범위 유효성
     h52 = overview["fiftyTwoWeekHigh"]
     l52 = overview["fiftyTwoWeekLow"]
-    range_ok = (h52 >= cur_price * 0.95) and (l52 <= cur_price * 1.05) and (h52 >= l52)
+    range_ok = h52 is not None and l52 is not None and (h52 >= cur_price * 0.95) and (l52 <= cur_price * 1.05) and (h52 >= l52)
     checks.append(("52-Week High/Low Band Bounds", range_ok, f"52W Low=${l52} <= Current=${cur_price} <= 52W High=${h52}"))
 
     # 4. 기술적 지표 (RSI, MACD, 볼린저) 정밀도

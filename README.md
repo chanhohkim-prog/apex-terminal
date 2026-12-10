@@ -13,9 +13,9 @@
                                                 │
                                                 ▼
                         ┌────────────────────────────────────────────────┐
-                        │        Data Layer (yfinance & SEC EDGAR)       │
+                        │        Data Layer (Nasdaq, Yahoo Finance & SEC)       │
                         │    - Real-time Price & OHLCV History           │
-                        │    - Financial Statements & Valuation Multiples│
+                        │    - Filed US GAAP 10-K Financial Statements│
                         │    - Live News Headlines & Market Indices      │
                         └───────────────────────┬────────────────────────┘
                                                 │
@@ -24,7 +24,7 @@
                         │      Quantitative Math & Indicator Engine      │
                         │    - Technical: RSI(14), MACD, SMA, Bollinger  │
                         │    - Fundamental: DCF Intrinsic Value, Margin  │
-                        │    - Risk: 1Y Max Drawdown (MDD), Beta, Sharpe │
+                        │    - Risk: Period Max Drawdown and Volatility │
                         └───────────────────────┬────────────────────────┘
                                                 │
                  ┌──────────────┬───────────────┴───────────────┬──────────────┐
@@ -43,7 +43,7 @@
                     │      👑 Chief Investment Officer (CIO) Agent   │
                     │   - Weighted Composite Score (0~100)           │
                     │   - Final Verdict: STRONG BUY / BUY / HOLD...  │
-                    │   - 12M Target Price & Expected Return (%)     │
+                    │   - DCF Scenario Value and Implied Upside (%)     │
                     │   - Executive Board Investment Memo            │
                     └───────────────────────┬────────────────────────┘
                                             │
@@ -62,7 +62,7 @@
 ## 💡 차별화 포인트
 
 1. **Zero-Key Zero-Cost (API 키 불필요)**:
-   - 고가의 OpenAI/Anthropic 유료 토큰 없이도, 내장 퀀트 수식 엔진을 통해 정밀한 전문 애널리스트 수준의 리포트를 실시간 무제한 생성합니다.
+   - Nasdaq Trader 종목 목록, Yahoo Finance 시세·뉴스, SEC EDGAR Company Facts를 사용합니다. 데이터 제공처의 가용성 및 호출 제한이 적용됩니다.
 2. **5인 멀티 에이전트 합의 알고리즘**:
    - 펀더멘털(35%), 테크니컬(25%), 센티먼트(20%), 리스크(20%)의 가중 평균으로 객관적이고 균형 잡힌 최종 투자 의결문(CIO Decision) 도출.
 3. **블룸버그 특유의 시각적 카타르시스**:
@@ -71,6 +71,22 @@
    - 크로스헤어 십자선 & 거래량 볼륨 오버레이 인터랙티브 차트
 
 ---
+
+## 데이터 검증 및 기록
+
+미국 상장 종목을 Nasdaq Trader 목록에서 확인한 뒤 시세를 조회합니다. 목록에서 찾을 수 없으면 `404 symbol_not_found`를 반환합니다. 종목 목록 또는 시세 제공처 오류는 `503 provider_unavailable`로 구분합니다. 시세 캐시는 티커·기간·봉 간격별로 5분간 유효합니다. 갱신 실패 시 만료된 캐시는 `stale_cache`, 제공처가 돌려준 시세 자체가 5일을 넘으면 `stale_quote`입니다. 응답에 원본 출처와 기준 시각을 함께 제공합니다.
+
+종합 의견은 최근 시세일까지의 완전한 일봉 201개 이상, USD 단일 발행사 보통주에 연결되는 연간 10-K 수치, 최근 14일 이내 종목·매체·링크가 확인된 기사로 계산합니다. 단기 조회, 미지원 공시, 재무 수치 부족, 뉴스 장애 시 확인된 자료와 `analysisStatus: withheld` 및 `issues`를 반환합니다. 의견과 점수는 저장하지 않습니다. DCF는 영업현금흐름에서 유형자산 취득액을 뺀 값으로 계산하며 성장률 및 할인율 가정은 결과에 표시합니다. 화면의 PER은 최근 연간 희석 EPS 기준입니다.
+
+기존 SQLite 테이블과 원본 보고서는 보존됩니다. 기존 분석은 이력에서 `legacy_unverified`로 표시되고, 새 시세만 별도 테이블에 보관됩니다. 새 투자 의견과 출처 기록은 같은 트랜잭션으로 저장됩니다. `APEX_DB_PATH`로 테스트용 DB를 지정할 수 있으며 `APEX_USER_AGENT`로 SEC 요청에 사용할 운영자 연락처를 설정할 수 있습니다.
+
+오프라인 회귀 테스트는 백엔드 의존성 설치 후 다음과 같이 실행합니다.
+
+```bash
+cd backend
+python -m pip install 'httpx==0.28.1'
+python -m unittest discover -s tests -v
+```
 
 ## ⚡ 빠른 실행 방법 (One-Click)
 
@@ -97,4 +113,4 @@ npm run dev
 
 ## ⌨️ 사용 예시
 - 커맨드 바에 `NVDA` 입력 후 `<GO>` 클릭 (또는 상단 단축 버튼 클릭)
-- 1초 만에 최신 주가, 캔들 차트, 4개 전문 에이전트 점수 및 CIO 의결문 스트리밍 확인!
+- 시세 기준 시각과 SEC 회계연도를 확인한 뒤, 종합 의견 또는 보류 사유를 확인합니다.

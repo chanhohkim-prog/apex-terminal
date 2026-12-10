@@ -1,5 +1,9 @@
-from fastapi import APIRouter, HTTPException, Query
-from app.data_fetcher import fetch_ticker_bundle, get_ticker_news
+import sqlite3
+import time
+from fastapi import APIRouter, HTTPException
+from app.sources import DataError, iso
+from app.financials import get_financials
+from app.data_fetcher import NEWS, fetch_ticker_bundle, get_ticker_news, market_date
 from app.quant_engine import compute_technical_indicators_from_bars, compute_fundamental_metrics_from_overview
 from app.agents.fundamental import run_fundamental_agent
 from app.agents.technical import run_technical_agent
@@ -16,60 +20,63 @@ def run_deep_dive_analysis(
     period: str = "1y",
     force_refresh: bool = False
 ):
-    """
-    ⚡ ULTRA-FAST PERSISTENT MULTI-AGENT ENGINE:
-    1. Checks local SQLite DB (<1ms).
-    2. Syncs from live Direct v8 if data is older than 5 minutes or force_refresh=True.
-    3. Runs Quant math & 4-Agent Committee.
-    4. Automatically commits full audit trail into SQLite history table.
-    """
+    bundle = fetch_ticker_bundle(symbol, range_period=period, force_refresh=force_refresh)
+    overview, bars = bundle["overview"], bundle["chartBars"]
+    symbol = overview["symbol"]
+    sources = {"listing": bundle["listing"], "prices": bundle["priceSource"]}
+    issues = []
+    tech = compute_technical_indicators_from_bars(bars)
+    if (len(bars) < 201 or bundle["incompleteBars"] or bars[-1]["time"] != market_date(bundle["quoteTime"])):
+        issues.append({"code": "insufficient_history", "source": sources["prices"]["source"],
+                       "message": "종합 의견에는 최근 시세일까지 완전한 일봉 201개 이상이 필요합니다."})
+
+    fund = None
+    statement = None
     try:
-        clean_symbol = symbol.upper().strip()
-        
-        # 1. Fetch bundled price & chart bars (Local DB or Direct v8)
-        bundle = fetch_ticker_bundle(clean_symbol, range_period=period, force_refresh=force_refresh)
-        overview = bundle["overview"]
-        chart_bars = bundle["chartBars"]
-        news = get_ticker_news(clean_symbol)
+        statement, sources["financials"] = get_financials(symbol, bundle["listing"], force_refresh)
+        fiscal_end = sources["financials"]["asOf"]
+        if any(day > fiscal_end for day in bundle["splitDates"]):
+            raise DataError("unverified_share_basis", "공시 이후 주식분할로 주당 수치의 환산이 필요합니다.",
+                            sources["financials"]["source"], 422)
+        if not bars or bars[0]["time"] > fiscal_end:
+            raise DataError("unverified_share_basis", "공시 이후 주식분할 이력을 확인할 수 있도록 조회 기간을 늘려 주세요.",
+                            sources["prices"]["source"], 422)
+        fund = compute_fundamental_metrics_from_overview(overview, statement)
+    except DataError as exc:
+        issues.append({**exc.detail, "component": "financials"})
 
-        # 2. In-memory Quant calculations
-        tech_indicators = compute_technical_indicators_from_bars(chart_bars)
-        fund_metrics = compute_fundamental_metrics_from_overview(overview, chart_bars)
+    news = []
+    try:
+        news = get_ticker_news(symbol)
+        sources["news"] = {"source": NEWS, "fetchedAt": iso(time.time()), "symbol": symbol}
+        if not news:
+            issues.append({"code": "insufficient_news", "source": NEWS,
+                           "message": "최근 14일간 종목 연결과 출처가 확인된 기사가 없습니다."})
+    except DataError as exc:
+        issues.append({**exc.detail, "component": "news"})
 
-        # 3. Multi-Agent Committee execution
-        fund_agent = run_fundamental_agent(overview, fund_metrics)
-        tech_agent = run_technical_agent(overview, tech_indicators)
-        sent_agent = run_sentiment_agent(overview, news)
-        risk_agent = run_risk_agent(overview, tech_indicators)
-
-        # 4. Chief Investment Officer synthesis
-        cio_verdict = run_cio_agent(overview, fund_agent, tech_agent, sent_agent, risk_agent)
-
-        payload = {
-            "symbol": clean_symbol,
-            "overview": overview,
-            "chartData": chart_bars,
-            "news": news,
-            "technicalIndicators": tech_indicators,
-            "fundamentalMetrics": fund_metrics,
-            "committee": {
-                "cio": cio_verdict,
-                "fundamental": fund_agent,
-                "technical": tech_agent,
-                "sentiment": sent_agent,
-                "risk": risk_agent
-            }
-        }
-
-        # 5. Persist analysis audit snapshot to SQLite
-        try:
-            save_analysis_to_db(clean_symbol, payload)
-        except Exception as e:
-            print(f"Failed to log analysis to DB: {e}")
-
+    payload = {
+        "symbol": symbol, "overview": overview, "chartData": bars, "news": news,
+        "technicalIndicators": tech, "fundamentalMetrics": fund, "financialInputs": statement,
+        "sources": sources, "issues": issues, "committee": None,
+        "analysisStatus": "withheld" if issues else "complete",
+    }
+    if issues:
         return payload
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Analysis failed for {symbol}: {str(e)}")
+    fundamental = run_fundamental_agent(overview, fund)
+    technical = run_technical_agent(overview, tech)
+    sentiment = run_sentiment_agent(overview, news)
+    risk = run_risk_agent(overview, tech)
+    payload["committee"] = {
+        "cio": run_cio_agent(overview, fundamental, technical, sentiment, risk),
+        "fundamental": fundamental, "technical": technical, "sentiment": sentiment, "risk": risk,
+    }
+    try:
+        save_analysis_to_db(symbol, payload)
+    except sqlite3.Error as exc:
+        raise HTTPException(503, detail={"code": "history_unavailable", "message": "분석 기록 저장에 실패했습니다."}) from exc
+    return payload
+
 
 @router.get("/history/{symbol}")
 def get_symbol_analysis_history(symbol: str, limit: int = 10):

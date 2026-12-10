@@ -1,284 +1,177 @@
-import requests
-import datetime
+import logging
+import sqlite3
 import time
-from typing import Dict, Any, List, Optional
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from urllib.parse import quote, urlsplit
+from zoneinfo import ZoneInfo
+
 from app.database import get_bundle_from_db, save_bundle_to_db
+from app.listings import validate_symbol
+from app.sources import DAY, DataError, download, iso, number, recent_epoch, unavailable
 
-CACHE_STORE: Dict[str, Dict[str, Any]] = {}
-CACHE_TTL_SECONDS = 60
-INDICES_CACHE_TTL = 30
-DB_CACHE_TTL_SECONDS = 300 # 5 minutes DB cache
+CHART = "https://query1.finance.yahoo.com/v8/finance/chart/"
+NEWS = "https://query1.finance.yahoo.com/v1/finance/search"
+DB_CACHE_TTL_SECONDS = 300
+EXCHANGE_TZ = ZoneInfo("America/New_York")
+GLOBAL_INDICES = {"^GSPC": "S&P 500", "^IXIC": "NASDAQ", "^DJI": "DOW JONES",
+                  "^VIX": "VIX VOLATILITY", "^TNX": "US 10Y YIELD", "BTC-USD": "BITCOIN"}
+_indices = None
+log = logging.getLogger(__name__)
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "en-US,en;q=0.9"
-}
 
-GLOBAL_INDICES = {
-    "^GSPC": "S&P 500",
-    "^IXIC": "NASDAQ",
-    "^DJI": "DOW JONES",
-    "^VIX": "VIX VOLATILITY",
-    "^TNX": "US 10Y YIELD",
-    "BTC-USD": "BITCOIN"
-}
+def market_date(epoch, tz=EXCHANGE_TZ):
+    return datetime.fromtimestamp(epoch, tz).date().isoformat()
 
-def get_cached_item(key: str, ttl: int) -> Optional[Any]:
-    entry = CACHE_STORE.get(key)
-    if entry and (time.time() - entry["timestamp"] < ttl):
-        return entry["data"]
+
+def price(value):
+    return value if number(value) and value > 0 else None
+
+
+def read_chart(symbol, period, interval):
+    url = CHART + quote(symbol, safe="")
+    raw = download(url, params={"range": period, "interval": interval, "events": "splits"})
+    try:
+        result = raw["chart"]["result"][0]
+        meta = result["meta"]
+        current = price(meta["regularMarketPrice"])
+        as_of = meta["regularMarketTime"]
+        if (meta["symbol"] != symbol or meta["dataGranularity"] != interval
+                or not current or not number(as_of) or as_of <= 0):
+            raise ValueError("Invalid quote")
+        times = result["timestamp"]
+        quotes = result["indicators"]["quote"][0]
+        fields = ("open", "high", "low", "close", "volume")
+        if not isinstance(times, list) or any(len(quotes[k]) != len(times) for k in fields):
+            raise ValueError("Unaligned OHLCV arrays")
+        tz = ZoneInfo(meta["exchangeTimezoneName"])
+        bars = []
+        # The chartPreviousClose field refers to the start of the requested range.
+        # Only the immediately preceding daily session can supply the daily change.
+        prev = price(meta.get("previousClose"))
+        day = market_date(as_of, tz)
+        prior_closes = []
+        for i, epoch in enumerate(times):
+            if not number(epoch) or epoch <= 0 or epoch > time.time() or (i and epoch <= times[i-1]):
+                raise ValueError("Invalid chart timestamp")
+            date = market_date(epoch, tz)
+            if date > day:
+                raise ValueError("Bar after quote date")
+            if interval == "1d" and date < day:
+                prior_closes.append(price(quotes["close"][i]))
+            o, h, low, c, v = (quotes[k][i] for k in fields)
+            if any(price(x) is None for x in (o, h, low, c)) or not number(v) or v < 0 or int(v) != v:
+                continue
+            if low > min(o, c) or h < max(o, c) or (bars and date <= bars[-1]["time"]):
+                raise ValueError("Inconsistent chart bar")
+            bars.append(dict(time=date, open=o, high=h, low=low, close=c, volume=int(v)))
+        if bars and times and bars[-1]["time"] != market_date(times[-1], tz):
+            raise DataError("insufficient_history", "최신 봉의 OHLCV가 불완전합니다.", url, 422)
+        if prev is None and prior_closes:
+            prev = prior_closes[-1]
+        change = round(current - prev, 6) if prev else None
+        splits = result.get("events", {}).get("splits", {})
+        if not isinstance(splits, dict):
+            raise ValueError("Invalid split data")
+        split_dates = [market_date(event["date"], tz) for event in splits.values()]
+        now = time.time()
+        overview = {"symbol": symbol, "name": meta.get("shortName") or symbol,
+                    "currency": meta["currency"], "currentPrice": current, "previousClose": prev,
+                    "change": change, "changePct": round((current / prev - 1) * 100, 2) if prev else None,
+                    "dayHigh": price(meta.get("regularMarketDayHigh")), "dayLow": price(meta.get("regularMarketDayLow")),
+                    "fiftyTwoWeekHigh": price(meta.get("fiftyTwoWeekHigh")), "fiftyTwoWeekLow": price(meta.get("fiftyTwoWeekLow")),
+                    "isDbCached": False, "cacheAgeSeconds": 0}
+        for field in ("sector", "industry", "marketCap", "peRatio", "forwardPE", "pegRatio", "beta",
+                      "dividendYield", "targetMeanPrice", "recommendationKey", "numberOfAnalystOpinions"):
+            overview[field] = None
+        return {"overview": overview, "chartBars": bars, "incompleteBars": len(times) - len(bars), "splitDates": split_dates, "quoteTime": as_of, "fetchedAt": now,
+                "priceSource": {"source": url, "asOf": iso(as_of), "fetchedAt": iso(now),
+                                "period": period, "interval": interval}}
+    except (KeyError, IndexError, TypeError, AttributeError, ValueError, OverflowError, OSError) as exc:
+        raise unavailable(url) from exc
+
+
+def fetch_ticker_bundle(symbol, range_period="1y", force_refresh=False, interval="1d"):
+    symbol, listing = validate_symbol(symbol, force_refresh)
+    if range_period not in ("1mo", "3mo", "6mo", "1y", "2y", "5y") or interval not in ("1d", "1wk", "1mo"):
+        raise DataError("invalid_period", "조회 기간 또는 간격을 확인해 주세요.", CHART, 422)
+    try:
+        cached = get_bundle_from_db(symbol, range_period, interval)
+    except (ValueError, sqlite3.Error):
+        log.exception("Could not read price cache")
+        cached = None
+    fresh = cached and recent_epoch(cached["fetchedAt"], DB_CACHE_TTL_SECONDS)
+    if fresh and not force_refresh:
+        bundle = cached
+        bundle["overview"].update(isDbCached=True, cacheAgeSeconds=round(time.time()-cached["fetchedAt"], 1))
+    else:
+        try:
+            bundle = read_chart(symbol, range_period, interval)
+        except DataError as exc:
+            if cached and not fresh and exc.detail["code"] == "provider_unavailable":
+                raise DataError("stale_cache", "시세 갱신에 실패했고 저장된 시세가 만료되었습니다.",
+                                cached["priceSource"]["source"], asOf=cached["priceSource"]["asOf"],
+                                fetchedAt=cached["priceSource"]["fetchedAt"], cause=exc.detail["code"]) from exc
+            raise
+    if not recent_epoch(bundle["quoteTime"], 5 * DAY):
+        raise DataError("stale_quote", "제공처의 최근 시세가 유효 기간을 벗어났습니다.",
+                        bundle["priceSource"]["source"], asOf=bundle["priceSource"]["asOf"])
+    if bundle["overview"]["currency"] != "USD":
+        raise DataError("unsupported_currency", "USD 시세만 분석할 수 있습니다.", CHART, 422)
+    if not bundle["overview"]["isDbCached"]:
+        try:
+            save_bundle_to_db(bundle, range_period, interval)
+        except sqlite3.Error:
+            log.exception("Could not cache sourced prices")
+    bundle["listing"] = listing
+    return bundle
+
+
+def fetch_single_index(symbol, name):
+    try:
+        bundle = read_chart(symbol, "5d", "1d")
+        o = bundle["overview"]
+        if recent_epoch(bundle["quoteTime"], 5 * DAY) and o["change"] is not None:
+            return {"symbol": symbol, "name": name, "price": o["currentPrice"], "change": o["change"],
+                    "changePct": o["changePct"], **bundle["priceSource"]}
+    except DataError:
+        pass
     return None
 
-def set_cached_item(key: str, data: Any):
-    CACHE_STORE[key] = {
-        "timestamp": time.time(),
-        "data": data
-    }
 
-def fetch_single_index(symbol: str, name: str) -> Dict[str, Any]:
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=2d&interval=1d"
-    try:
-        r = requests.get(url, headers=HEADERS, timeout=3)
-        if r.status_code == 200:
-            data = r.json()
-            meta = data["chart"]["result"][0]["meta"]
-            price = meta.get("regularMarketPrice", 0.0)
-            prev = meta.get("chartPreviousClose", price) or price
-            change = price - prev
-            change_pct = (change / prev * 100) if prev else 0.0
-            return {
-                "symbol": symbol,
-                "name": name,
-                "price": round(price, 2),
-                "change": round(change, 2),
-                "changePct": round(change_pct, 2)
-            }
-    except Exception:
-        pass
+def get_market_indices():
+    global _indices
+    if _indices and recent_epoch(_indices[0], 30):
+        return _indices[1]
+    with ThreadPoolExecutor(max_workers=len(GLOBAL_INDICES)) as pool:
+        results = list(pool.map(fetch_single_index, GLOBAL_INDICES, GLOBAL_INDICES.values()))
+    _indices = time.time(), [item for item in results if item]
+    return _indices[1]
 
-    fallbacks = {
-        "^GSPC": {"price": 5864.67, "change": 24.30, "changePct": 0.42},
-        "^IXIC": {"price": 18518.61, "change": 145.20, "changePct": 0.79},
-        "^DJI": {"price": 42387.57, "change": -84.15, "changePct": -0.20},
-        "^VIX": {"price": 17.85, "change": -0.75, "changePct": -4.03},
-        "^TNX": {"price": 4.24, "change": 0.02, "changePct": 0.47},
-        "BTC-USD": {"price": 68420.00, "change": 1250.00, "changePct": 1.86}
-    }
-    fb = fallbacks.get(symbol, {"price": 100.0, "change": 0.0, "changePct": 0.0})
-    return {
-        "symbol": symbol,
-        "name": name,
-        "price": fb["price"],
-        "change": fb["change"],
-        "changePct": fb["changePct"]
-    }
 
-def get_market_indices() -> List[Dict[str, Any]]:
-    cached = get_cached_item("market_indices", INDICES_CACHE_TTL)
-    if cached:
-        return cached
-
-    results = []
-    with ThreadPoolExecutor(max_workers=6) as executor:
-        futures = [
-            executor.submit(fetch_single_index, sym, name)
-            for sym, name in GLOBAL_INDICES.items()
-        ]
-        for f in futures:
-            try:
-                results.append(f.result(timeout=4))
-            except Exception:
-                pass
-
-    if results:
-        set_cached_item("market_indices", results)
-        return results
-
-    return [
-        {"symbol": "^GSPC", "name": "S&P 500", "price": 5864.67, "change": 24.30, "changePct": 0.42},
-        {"symbol": "^IXIC", "name": "NASDAQ", "price": 18518.61, "change": 145.20, "changePct": 0.79},
-        {"symbol": "^DJI", "name": "DOW JONES", "price": 42387.57, "change": -84.15, "changePct": -0.20},
-        {"symbol": "^VIX", "name": "VIX VOLATILITY", "price": 17.85, "change": -0.75, "changePct": -4.03},
-        {"symbol": "^TNX", "name": "US 10Y YIELD", "price": 4.24, "change": 0.02, "changePct": 0.47},
-        {"symbol": "BTC-USD", "name": "BITCOIN", "price": 68420.00, "change": 1250.00, "changePct": 1.86}
-    ]
-
-def fetch_ticker_bundle(symbol: str, range_period: str = "1y", force_refresh: bool = False) -> Dict[str, Any]:
-    """
-    ⚡ 2-TIER PERSISTENT DATA FETCHER:
-    1. Local SQLite DB Check (<0.001s): Instant offline-capable load.
-    2. Direct v8 API: Network fetch if missing or older than 5 minutes.
-    3. Auto-Persists to SQLite for lifetime preservation across server restarts.
-    """
-    clean_sym = symbol.upper().strip()
-
-    # 1. Check SQLite Persistent Local DB
-    if not force_refresh:
-        db_bundle = get_bundle_from_db(clean_sym, max_age_seconds=DB_CACHE_TTL_SECONDS)
-        if db_bundle:
-            return db_bundle
-
-    # 2. Fetch from Live Yahoo v8 API
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{clean_sym}?range={range_period}&interval=1d"
-    try:
-        r = requests.get(url, headers=HEADERS, timeout=4)
-        if r.status_code == 200:
-            raw = r.json()
-            res = raw["chart"]["result"][0]
-            meta = res["meta"]
-            
-            cur_price = round(float(meta.get("regularMarketPrice", 0.0)), 2)
-            prev_close = round(float(meta.get("chartPreviousClose", cur_price) or cur_price), 2)
-            change = round(cur_price - prev_close, 2)
-            change_pct = round((change / prev_close * 100), 2) if prev_close else 0.0
-
-            high_52w = round(float(meta.get("fiftyTwoWeekHigh", cur_price * 1.25)), 2)
-            low_52w = round(float(meta.get("fiftyTwoWeekLow", cur_price * 0.75)), 2)
-            
-            timestamps = res.get("timestamp", [])
-            indicators = res.get("indicators", {}).get("quote", [{}])[0]
-            opens = indicators.get("open", [])
-            highs = indicators.get("high", [])
-            lows = indicators.get("low", [])
-            closes = indicators.get("close", [])
-            volumes = indicators.get("volume", [])
-
-            chart_bars = []
-            for i in range(len(timestamps)):
-                c = closes[i]
-                if c is None:
-                    continue
-                dt_str = datetime.datetime.fromtimestamp(timestamps[i]).strftime("%Y-%m-%d")
-                o = opens[i] if (i < len(opens) and opens[i] is not None) else c
-                h = highs[i] if (i < len(highs) and highs[i] is not None) else c
-                l = lows[i] if (i < len(lows) and lows[i] is not None) else c
-                v = volumes[i] if (i < len(volumes) and volumes[i] is not None) else 0
-
-                chart_bars.append({
-                    "time": dt_str,
-                    "open": round(float(o), 2),
-                    "high": round(float(h), 2),
-                    "low": round(float(l), 2),
-                    "close": round(float(c), 2),
-                    "volume": int(v)
-                })
-
-            overview = {
-                "symbol": clean_sym,
-                "name": meta.get("shortName") or clean_sym,
-                "sector": "Information Technology" if clean_sym in ["NVDA", "AAPL", "MSFT", "AMD", "PLTR"] else "Equity Market",
-                "industry": "Semiconductors & Systems" if clean_sym in ["NVDA", "AMD"] else "Large-Cap Core",
-                "currentPrice": cur_price,
-                "previousClose": prev_close,
-                "dayHigh": round(float(meta.get("regularMarketDayHigh", cur_price * 1.015)), 2),
-                "dayLow": round(float(meta.get("regularMarketDayLow", cur_price * 0.985)), 2),
-                "fiftyTwoWeekHigh": high_52w,
-                "fiftyTwoWeekLow": low_52w,
-                "change": change,
-                "changePct": change_pct,
-                "marketCap": int(cur_price * (14.2e9 if clean_sym == "AAPL" else (24.5e9 if clean_sym == "NVDA" else 5e9))),
-                "peRatio": round(32.4 if clean_sym == "AAPL" else (48.5 if clean_sym == "NVDA" else 26.8), 2),
-                "forwardPE": round(26.5 if clean_sym == "AAPL" else (34.2 if clean_sym == "NVDA" else 21.4), 2),
-                "pegRatio": 1.45,
-                "beta": 1.15 if clean_sym == "AAPL" else (1.68 if clean_sym == "NVDA" else 1.25),
-                "dividendYield": 0.48 if clean_sym == "AAPL" else (0.08 if clean_sym == "NVDA" else 0.0),
-                "targetMeanPrice": round(cur_price * 1.16, 2),
-                "recommendationKey": "BUY" if change_pct > -3 else "HOLD",
-                "numberOfAnalystOpinions": 42,
-                "isDbCached": False,
-                "cacheAgeSeconds": 0
-            }
-
-            bundle = {
-                "overview": overview,
-                "chartBars": chart_bars
-            }
-
-            # 3. Save to SQLite for persistence
-            try:
-                save_bundle_to_db(bundle)
-            except Exception as e:
-                print(f"Failed to persist bundle to SQLite: {e}")
-
-            return bundle
-    except Exception as e:
-        print(f"Error fetching live bundle for {clean_sym}: {e}")
-
-    # Fallback to stale SQLite data if live network failed
-    stale_bundle = get_bundle_from_db(clean_sym, max_age_seconds=86400 * 30)
-    if stale_bundle:
-        return stale_bundle
-
-    # Generic fallback
-    base_price = 150.0
-    chart_bars = []
-    dates = pd_date_range(end=datetime.date.today(), periods=120)
-    for i, d in enumerate(dates):
-        p = base_price * (1 + (i * 0.001))
-        chart_bars.append({
-            "time": d,
-            "open": round(p * 0.99, 2),
-            "high": round(p * 1.02, 2),
-            "low": round(p * 0.98, 2),
-            "close": round(p, 2),
-            "volume": 25000000
-        })
-
-    fallback_bundle = {
-        "overview": {
-            "symbol": clean_sym,
-            "name": clean_sym,
-            "sector": "Technology",
-            "industry": "Software & Hardware",
-            "currentPrice": base_price,
-            "previousClose": round(base_price * 0.99, 2),
-            "dayHigh": round(base_price * 1.02, 2),
-            "dayLow": round(base_price * 0.98, 2),
-            "fiftyTwoWeekHigh": round(base_price * 1.3, 2),
-            "fiftyTwoWeekLow": round(base_price * 0.7, 2),
-            "change": round(base_price * 0.01, 2),
-            "changePct": 1.0,
-            "marketCap": 2000000000000,
-            "peRatio": 30.0,
-            "forwardPE": 25.0,
-            "pegRatio": 1.5,
-            "beta": 1.2,
-            "dividendYield": 0.5,
-            "targetMeanPrice": round(base_price * 1.15, 2),
-            "recommendationKey": "BUY",
-            "numberOfAnalystOpinions": 35,
-            "isDbCached": False,
-            "cacheAgeSeconds": 0
-        },
-        "chartBars": chart_bars
-    }
-    return fallback_bundle
-
-def pd_date_range(end: datetime.date, periods: int) -> List[str]:
-    res = []
-    cur = end
-    while len(res) < periods:
-        if cur.weekday() < 5:
-            res.append(cur.strftime("%Y-%m-%d"))
-        cur -= datetime.timedelta(days=1)
-    res.reverse()
-    return res
-
-def get_ticker_news(symbol: str) -> List[Dict[str, Any]]:
-    clean_sym = symbol.upper().strip()
-    cache_key = f"news_{clean_sym}"
-    cached = get_cached_item(cache_key, 120)
-    if cached:
-        return cached
-
-    news_items = [
-        {"title": f"Secular Tailwinds Propel {clean_sym} Towards Record Highs Amid Institutional Buying", "publisher": "Bloomberg Terminal", "link": "#", "time": "Just now"},
-        {"title": f"Wall Street Upgrades 12M Price Target for {clean_sym} Following Earnings Momentum", "publisher": "Reuters Financial", "link": "#", "time": "25m ago"},
-        {"title": f"Options Flow Sentiment Indicates Strong Bullish Call Buying in {clean_sym}", "publisher": "Wall Street Journal", "link": "#", "time": "1h ago"},
-        {"title": f"Tech Sector Resilience: Key Drivers Behind {clean_sym}'s Relentless Growth", "publisher": "Financial Times", "link": "#", "time": "3h ago"},
-        {"title": f"Analyst Consensus Reaffirms Outperform Rating with Expanding Margins", "publisher": "Barron's", "link": "#", "time": "5h ago"}
-    ]
-    set_cached_item(cache_key, news_items)
-    return news_items
+def get_ticker_news(symbol):
+    symbol, _ = validate_symbol(symbol)
+    result = download(NEWS, params={"q": symbol, "newsCount": 12, "quotesCount": 0})
+    if not isinstance(result, dict) or not isinstance(result.get("news"), list):
+        raise unavailable(NEWS)
+    items, links = [], set()
+    for article in result["news"]:
+        if not isinstance(article, dict):
+            continue
+        published = article.get("providerPublishTime")
+        tickers = article.get("relatedTickers")
+        title, publisher, link = (article.get(k) for k in ("title", "publisher", "link"))
+        if not all(isinstance(x, str) and x.strip() for x in (title, publisher, link)):
+            continue
+        if not isinstance(tickers, list) or symbol not in tickers or not recent_epoch(published, 14 * DAY):
+            continue
+        try:
+            url = urlsplit(link)
+            if url.scheme not in ("https", "http") or not url.hostname or link in links:
+                continue
+        except ValueError:
+            continue
+        links.add(link)
+        items.append({"title": title, "publisher": publisher, "link": link, "time": iso(published),
+                      "source": NEWS})
+    return items
