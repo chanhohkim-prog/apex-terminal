@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from app.database import get_bundle_from_db, save_bundle_to_db
 from app.listings import validate_symbol
+from app.market_history import read_market_history
 from app.sources import DAY, DataError, download, iso, number, recent_epoch, unavailable
 
 CHART = "https://query1.finance.yahoo.com/v8/finance/chart/"
@@ -17,6 +18,7 @@ EXCHANGE_TZ = ZoneInfo("America/New_York")
 GLOBAL_INDICES = {"^GSPC": "S&P 500", "^IXIC": "NASDAQ", "^DJI": "DOW JONES",
                   "^VIX": "VIX VOLATILITY", "^TNX": "US 10Y YIELD", "BTC-USD": "BITCOIN"}
 _indices = None
+_yahoo_chart_retry_at = 0.0
 log = logging.getLogger(__name__)
 
 
@@ -30,7 +32,16 @@ def price(value):
 
 def read_chart(symbol, period, interval):
     url = CHART + quote(symbol, safe="")
-    raw = download(url, params={"range": period, "interval": interval, "events": "splits"})
+    global _yahoo_chart_retry_at
+    if time.monotonic() < _yahoo_chart_retry_at:
+        raise DataError("provider_unavailable", "Yahoo Finance 호출 제한 대기 중입니다.", url, upstreamStatus=429)
+    params = {"range": period, "interval": interval, "events": "splits"}
+    try:
+        raw = download(url, params=params)
+    except DataError as exc:
+        if exc.detail.get("upstreamStatus") == 429:
+            _yahoo_chart_retry_at = time.monotonic() + max(1, exc.detail.get("retryAfterSeconds", 60))
+        raise
     try:
         result = raw["chart"]["result"][0]
         meta = result["meta"]
@@ -51,6 +62,10 @@ def read_chart(symbol, period, interval):
         prev = price(meta.get("previousClose"))
         day = market_date(as_of, tz)
         prior_closes = []
+        close_from_quote = False
+        regular = (meta.get("currentTradingPeriod") or {}).get("regular") or {}
+        session_end = regular.get("end")
+        session_start = regular.get("start")
         for i, epoch in enumerate(times):
             if not number(epoch) or epoch <= 0 or epoch > time.time() or (i and epoch <= times[i-1]):
                 raise ValueError("Invalid chart timestamp")
@@ -60,13 +75,21 @@ def read_chart(symbol, period, interval):
             if interval == "1d" and date < day:
                 prior_closes.append(price(quotes["close"][i]))
             o, h, low, c, v = (quotes[k][i] for k in fields)
+            # A final daily row can omit only the close while the same response already
+            # contains the closing print. Bind it to the exchange's own session boundary.
+            if (c is None and i == len(times) - 1 and interval == "1d" and date == day
+                    and number(session_start) and number(session_end)
+                    and session_start <= epoch < session_end <= time.time()
+                    and market_date(session_end, tz) == day and 0 <= as_of - session_end <= 60
+                    and price(low) and price(h) and low <= current <= h
+                    and price(o) and number(v) and v >= 0 and int(v) == v):
+                c = current
+                close_from_quote = True
             if any(price(x) is None for x in (o, h, low, c)) or not number(v) or v < 0 or int(v) != v:
                 continue
             if low > min(o, c) or h < max(o, c) or (bars and date <= bars[-1]["time"]):
                 raise ValueError("Inconsistent chart bar")
             bars.append(dict(time=date, open=o, high=h, low=low, close=c, volume=int(v)))
-        if bars and times and bars[-1]["time"] != market_date(times[-1], tz):
-            raise DataError("insufficient_history", "최신 봉의 OHLCV가 불완전합니다.", url, 422)
         if prev is None and prior_closes:
             prev = prior_closes[-1]
         change = round(current - prev, 6) if prev else None
@@ -81,14 +104,44 @@ def read_chart(symbol, period, interval):
                     "dayHigh": price(meta.get("regularMarketDayHigh")), "dayLow": price(meta.get("regularMarketDayLow")),
                     "fiftyTwoWeekHigh": price(meta.get("fiftyTwoWeekHigh")), "fiftyTwoWeekLow": price(meta.get("fiftyTwoWeekLow")),
                     "isDbCached": False, "cacheAgeSeconds": 0}
-        for field in ("sector", "industry", "marketCap", "peRatio", "forwardPE", "pegRatio", "beta",
-                      "dividendYield", "targetMeanPrice", "recommendationKey", "numberOfAnalystOpinions"):
-            overview[field] = None
-        return {"overview": overview, "chartBars": bars, "incompleteBars": len(times) - len(bars), "splitDates": split_dates, "quoteTime": as_of, "fetchedAt": now,
-                "priceSource": {"source": url, "asOf": iso(as_of), "fetchedAt": iso(now),
-                                "period": period, "interval": interval}}
+        source = {"source": url, "provider": "Yahoo Finance", "asOf": iso(as_of),
+                  "fetchedAt": iso(now), "period": period, "interval": interval,
+                  "chartFrom": bars[0]["time"] if bars else None, "chartThrough": bars[-1]["time"] if bars else None}
+        if close_from_quote:
+            source["lastBarCloseSource"] = "meta.regularMarketPrice"
+        if interval == "1d" and (not bars or bars[-1]["time"] != day):
+            source["awaitingLatestBar"] = True
+        return {"overview": overview, "chartBars": bars, "incompleteBars": len(times) - len(bars),
+                "splitDates": split_dates, "quoteTime": as_of, "fetchedAt": now, "priceSource": source}
     except (KeyError, IndexError, TypeError, AttributeError, ValueError, OverflowError, OSError) as exc:
         raise unavailable(url) from exc
+
+
+def load_prices(symbol, period, interval, name):
+    primary = None
+    primary_error = None
+    try:
+        primary = read_chart(symbol, period, interval)
+        if not recent_epoch(primary["quoteTime"], 5 * DAY):
+            raise DataError("stale_quote", "제공처의 최근 시세가 유효 기간을 벗어났습니다.",
+                            primary["priceSource"]["source"], asOf=primary["priceSource"]["asOf"])
+        if primary["chartBars"] and not primary["priceSource"].get("awaitingLatestBar"):
+            return primary
+    except DataError as exc:
+        primary, primary_error = None, exc
+    try:
+        backup = read_market_history(symbol, period, interval, name)
+    except DataError as exc:
+        if primary is not None:
+            return primary  # The observed quote and earlier complete bars remain usable.
+        primary_error.detail["fallback"] = exc.detail
+        raise primary_error from exc
+    if primary is not None and backup["priceSource"]["asOf"] < market_date(primary["quoteTime"]):
+        # Keep the newer actual quote. Never splice two providers' OHLCV or replace it
+        # with yesterday's close. If Yahoo supplied zero bars, use the labelled backup.
+        if primary["chartBars"]:
+            return primary
+    return backup
 
 
 def fetch_ticker_bundle(symbol, range_period="1y", force_refresh=False, interval="1d"):
@@ -100,13 +153,16 @@ def fetch_ticker_bundle(symbol, range_period="1y", force_refresh=False, interval
     except (ValueError, sqlite3.Error):
         log.exception("Could not read price cache")
         cached = None
-    fresh = cached and recent_epoch(cached["fetchedAt"], DB_CACHE_TTL_SECONDS)
+    ttl = DB_CACHE_TTL_SECONDS
+    if cached and (cached["priceSource"].get("limitedHistory") or cached["priceSource"].get("awaitingLatestBar")):
+        ttl = 30
+    fresh = cached and recent_epoch(cached["fetchedAt"], ttl)
     if fresh and not force_refresh:
         bundle = cached
         bundle["overview"].update(isDbCached=True, cacheAgeSeconds=round(time.time()-cached["fetchedAt"], 1))
     else:
         try:
-            bundle = read_chart(symbol, range_period, interval)
+            bundle = load_prices(symbol, range_period, interval, listing["name"])
         except DataError as exc:
             if cached and not fresh and exc.detail["code"] == "provider_unavailable":
                 raise DataError("stale_cache", "시세 갱신에 실패했고 저장된 시세가 만료되었습니다.",
@@ -118,6 +174,9 @@ def fetch_ticker_bundle(symbol, range_period="1y", force_refresh=False, interval
                         bundle["priceSource"]["source"], asOf=bundle["priceSource"]["asOf"])
     if bundle["overview"]["currency"] != "USD":
         raise DataError("unsupported_currency", "USD 시세만 분석할 수 있습니다.", CHART, 422)
+    for field in ("sector", "industry", "marketCap", "peRatio", "forwardPE", "pegRatio", "beta",
+                  "dividendYield", "targetMeanPrice", "recommendationKey", "numberOfAnalystOpinions"):
+        bundle["overview"].setdefault(field, None)
     if not bundle["overview"]["isDbCached"]:
         try:
             save_bundle_to_db(bundle, range_period, interval)
