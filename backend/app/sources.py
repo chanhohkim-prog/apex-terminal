@@ -3,6 +3,7 @@ import math
 import os
 import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import requests
 from fastapi import HTTPException
@@ -29,6 +30,13 @@ def download(url, *, params=None, plain=False):
     except requests.HTTPError as exc:
         error = unavailable(url)
         error.detail["upstreamStatus"] = response.status_code
+        retry = response.headers.get("Retry-After")
+        if response.status_code == 429 and isinstance(retry, str):
+            try:
+                seconds = int(retry) if retry.isdigit() else int(parsedate_to_datetime(retry).timestamp() - time.time())
+                error.detail["retryAfterSeconds"] = max(0, seconds)
+            except (TypeError, ValueError, OverflowError):
+                pass
         raise error from exc
     except (requests.RequestException, ValueError) as exc:
         raise unavailable(url) from exc

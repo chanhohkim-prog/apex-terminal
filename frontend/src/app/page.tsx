@@ -251,7 +251,12 @@ export default function TerminalHome() {
       {data && (
         <div className="flex flex-wrap gap-4 px-4 py-2 text-xs text-gray-300">
           <a href={data.sources.listing.source} target="_blank" rel="noreferrer">종목 목록 · Nasdaq Trader</a>
-          <a href={`${data.sources.prices.source}?range=${period}&interval=1d`} target="_blank" rel="noreferrer">시세 · Yahoo Finance</a>
+          <a href={data.sources.prices.provider === "Market History" ? data.sources.prices.source : `${data.sources.prices.source}?range=${period}&interval=1d`} target="_blank" rel="noreferrer">
+            {data.sources.prices.quoteKind === "daily_close" ? "일봉 종가" : "시세"} · {data.sources.prices.provider ?? "Yahoo Finance"}
+          </a>
+          {data.sources.prices.limitedHistory && <span>무료 대체 차트 · {data.sources.prices.chartFrom} ~ {data.sources.prices.chartThrough}</span>}
+          {data.sources.prices.awaitingLatestBar && <span>최근 완전한 일봉 · {data.sources.prices.chartThrough ?? "없음"}</span>}
+          {data.sources.prices.lastBarCloseSource && <span>최신 일봉 종가 · 정규장 마감 체결가</span>}
           {data.sources.financials && <a href={data.sources.financials.filingUrl} target="_blank" rel="noreferrer">
             SEC 10-K · 회계연도 말 {data.sources.financials.asOf}
           </a>}
@@ -436,7 +441,7 @@ export default function TerminalHome() {
             <AgentCommittee committee={committee} />
           ) : (
             <div className="text-center p-8 text-gray-500 font-mono">
-              {data?.issues?.length ? (<><strong>투자 의견 보류</strong>{data.issues.map((issue: { code: string; message: string }, i: number) => <p key={i} className="mt-2">{issue.message}</p>)}</>) : "투자 의견이 없습니다."}
+              {data?.issues?.length ? (<><strong>투자 의견 보류</strong>{data.issues.map((issue: { code: string; message: string; component?: string }, i: number) => <p key={i} className="mt-2">{issue.component === "news" ? "뉴스 · " : issue.component === "financials" ? "재무 · " : ""}{issue.message}</p>)}</>) : "투자 의견이 없습니다."}
             </div>
           )}
         </div>

@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 # The database module initializes its schema on import. Never touch the shipped DB.
 _sandbox = tempfile.TemporaryDirectory()
 with patch.dict(os.environ, APEX_DB_PATH=str(Path(_sandbox.name) / "bootstrap.db")):
-    from app import data_fetcher, database, financials, listings
+    from app import data_fetcher, database, financials, listings, market_history
     from app.main import app
 
 DAY = 86400
@@ -80,6 +80,7 @@ class SourcedAnalysis(unittest.TestCase):
         database.init_db()
         listings._directory = financials._issuers = data_fetcher._indices = None
         financials._statements.clear()
+        data_fetcher._yahoo_chart_retry_at = market_history._next_range = 0.0
         self.responses = {
             listings.DIRECTORY: directory(),
             data_fetcher.CHART + "ABC": chart(),
@@ -203,6 +204,120 @@ class SourcedAnalysis(unittest.TestCase):
         raw = self.responses[data_fetcher.CHART + "ABC"]
         raw["chart"]["result"][0]["indicators"]["quote"][0]["volume"][0] = None
         self.assertEqual(len(self.withheld("insufficient_history")["chartData"]), 209)
+
+    def backup_rows(self, symbol="ABC", days=10):
+        today = datetime.now(market_history.NEW_YORK).date()
+        rows = []
+        for offset in range(days, 0, -1):
+            day = today - timedelta(days=offset)
+            stamp = datetime.combine(day, datetime.min.time(), market_history.NEW_YORK)
+            rows.append({"symbol": symbol, "timestamp": stamp.astimezone(timezone.utc).isoformat(),
+                         "open": 100, "high": 105, "low": 98, "close": 104, "volume": 123456,
+                         "is_gap": False, "gap_fill_method": 0})
+        return {"bars": rows, "count": len(rows), "next_cursor": None}
+
+    def rate_limit_yahoo(self):
+        original = self.get.side_effect
+        def fetch(url, **kwargs):
+            if url != data_fetcher.CHART + "ABC":
+                return original(url, **kwargs)
+            response = Mock(status_code=429, headers={"Retry-After": "90"})
+            response.raise_for_status.side_effect = requests.HTTPError(response=response)
+            return response
+        self.get.side_effect = fetch
+
+    def test_yahoo_429_returns_actual_backup_bars_and_caches_provenance(self):
+        self.rate_limit_yahoo()
+        self.responses[market_history.BASE + "ABC/1d"] = self.backup_rows()
+        data = self.withheld("unverified_share_basis")
+        self.assertEqual(data["overview"]["currentPrice"], 104)
+        self.assertEqual(data["chartData"][-1]["volume"], 123456)
+        self.assertEqual(data["sources"]["prices"]["asOf"], data["chartData"][-1]["time"])
+        self.assertEqual(data["sources"]["prices"]["provider"], "Market History")
+        self.assertEqual(data["sources"]["prices"]["quoteKind"], "daily_close")
+        self.assertGreater(data_fetcher._yahoo_chart_retry_at, time.monotonic()+80)
+        cached = self.client.get("/api/market/overview/ABC").json()
+        self.assertTrue(cached["isDbCached"])
+        self.assertEqual(cached["prices"], data["sources"]["prices"])
+        self.client.get(DEEP+"ABC?force_refresh=true")
+        self.assertEqual(sum(c.args[0] == data_fetcher.CHART + "ABC" for c in self.get.call_args_list), 1)
+
+    def test_dated_limit_serves_only_the_verified_preview(self):
+        self.responses[data_fetcher.CHART + "ABC"] = requests.Timeout()
+        url = market_history.BASE+"ABC/1d"
+        self.responses[url] = self.backup_rows()
+        original = self.get.side_effect
+        def fetch(url_, **kwargs):
+            if url_ == url and "start" in kwargs["params"]:
+                response = Mock(status_code=429, headers={})
+                response.raise_for_status.side_effect = requests.HTTPError(response=response)
+                return response
+            return original(url_, **kwargs)
+        self.get.side_effect = fetch
+        d = self.client.get(DEEP + "ABC").json()
+        self.assertTrue(d["sources"]["prices"]["limitedHistory"])
+        self.assertEqual(len(d["chartData"]), 10)
+        self.assertNotIn("start=", d["sources"]["prices"]["source"])
+
+    def test_backup_rejects_wrong_symbol_stale_and_fabricated_gap_rows(self):
+        self.responses[data_fetcher.CHART + "ABC"] = requests.Timeout()
+        url = market_history.BASE+"ABC/1d"
+        wrong = self.backup_rows("OTHER")
+        old = self.backup_rows()
+        for r in old["bars"]:
+            r["timestamp"] = r["timestamp"].replace(r["timestamp"][:4], "2020")
+        gaps = self.backup_rows()
+        for r in gaps["bars"]:
+            r["is_gap"] = True
+        for backup in (wrong, old, gaps):
+            self.responses[url] = backup
+            r = self.client.get(DEEP+"ABC")
+            self.assertEqual(r.status_code, 503)
+            self.assertNotIn("chartData", r.json())
+        self.assertFalse(self.history())
+
+    def test_daily_closing_print_bound_to_exact_session(self):
+        result = self.responses[data_fetcher.CHART + "ABC"]["chart"]["result"][0]
+        quotes = result["indicators"]["quote"][0]
+        quotes["close"][-1] = None
+        today = datetime.now(market_history.NEW_YORK).date() - timedelta(days=1)
+        close = datetime.combine(today, datetime.min.time(), market_history.NEW_YORK).replace(hour=16)
+        start = close.replace(hour=9, minute=30)
+        result["timestamp"] = [int(start.timestamp()) - i*DAY for i in reversed(range(len(result["timestamp"])))]
+        result["meta"].update(regularMarketTime=int(close.timestamp())+1,
+                              currentTradingPeriod={"regular": {"start": int(start.timestamp()), "end": int(close.timestamp())}})
+        data = self.client.get(DEEP+"ABC").json()
+        self.assertEqual(data["chartData"][-1]["close"], 74)
+        self.assertEqual(data["sources"]["prices"]["lastBarCloseSource"], "meta.regularMarketPrice")
+        self.assertEqual(len(data["chartData"]), 210)
+        self.assertFalse(any(market_history.BASE in c.args[0] for c in self.get.call_args_list))
+
+    def test_missing_volume_and_intraday_print_never_complete_a_bar(self):
+        result = self.responses[data_fetcher.CHART + "ABC"]["chart"]["result"][0]
+        quotes = result["indicators"]["quote"][0]
+        quotes["close"][-1] = None
+        as_of = result["meta"]["regularMarketTime"]
+        result["meta"]["currentTradingPeriod"] = {"regular": {"start": as_of-3600, "end": as_of+3600}}
+        r = self.client.get(DEEP+"ABC").json()
+        self.assertIsNone(r["committee"])
+        self.assertTrue(r["sources"]["prices"]["awaitingLatestBar"])
+        self.assertEqual(r["overview"]["currentPrice"], 74)
+        self.assertEqual(len(r["chartData"]), 209)
+        self.assertEqual(r["chartData"][-1]["close"], 72)
+        quotes["volume"][-1] = None
+        result["meta"]["currentTradingPeriod"]["regular"]["end"] = as_of
+        r = self.client.get(DEEP+"ABC?force_refresh=true").json()
+        self.assertEqual(len(r["chartData"]), 209)
+        self.assertNotIn("lastBarCloseSource", r["sources"]["prices"])
+
+    def test_backup_aggregates_real_daily_bars_for_weekly_history(self):
+        self.responses[data_fetcher.CHART+"ABC"] = requests.Timeout()
+        self.responses[market_history.BASE+"ABC/1d"] = self.backup_rows(days=13)
+        daily = self.client.get("/api/market/history/ABC?interval=1d").json()
+        weekly = self.client.get("/api/market/history/ABC?interval=1wk").json()
+        self.assertLess(len(weekly), len(daily))
+        self.assertEqual(sum(b["volume"] for b in weekly), sum(b["volume"] for b in daily))
+        self.assertEqual(weekly[-1]["close"], daily[-1]["close"])
 
     def test_absent_financials_vs_provider_outage(self):
         del self.responses[SEC]["facts"]["us-gaap"]["PaymentsToAcquirePropertyPlantAndEquipment"]

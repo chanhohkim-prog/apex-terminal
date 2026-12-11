@@ -26,15 +26,23 @@ def run_deep_dive_analysis(
     sources = {"listing": bundle["listing"], "prices": bundle["priceSource"]}
     issues = []
     tech = compute_technical_indicators_from_bars(bars)
-    if (len(bars) < 201 or bundle["incompleteBars"] or bars[-1]["time"] != market_date(bundle["quoteTime"])):
+    history_message = None
+    if len(bars) < 201:
+        history_message = f"확인된 일봉 {len(bars)}개를 표시합니다. 종합 의견에는 201개 이상이 필요합니다."
+    elif bundle["incompleteBars"] or bars[-1]["time"] != market_date(bundle["quoteTime"]):
+        history_message = "일부 거래일의 OHLCV가 누락되어 완전한 일봉만 표시하고 종합 의견은 보류합니다."
+    if history_message:
         issues.append({"code": "insufficient_history", "source": sources["prices"]["source"],
-                       "message": "종합 의견에는 최근 시세일까지 완전한 일봉 201개 이상이 필요합니다."})
+                       "message": history_message})
 
     fund = None
     statement = None
     try:
         statement, sources["financials"] = get_financials(symbol, bundle["listing"], force_refresh)
         fiscal_end = sources["financials"]["asOf"]
+        if bundle["splitDates"] is None:
+            raise DataError("unverified_share_basis", "대체 시세에는 주식분할 이력이 없어 주당 가치평가를 보류합니다.",
+                            sources["prices"]["source"], 422)
         if any(day > fiscal_end for day in bundle["splitDates"]):
             raise DataError("unverified_share_basis", "공시 이후 주식분할로 주당 수치의 환산이 필요합니다.",
                             sources["financials"]["source"], 422)
