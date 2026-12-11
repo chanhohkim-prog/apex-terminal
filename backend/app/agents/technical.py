@@ -10,17 +10,17 @@ def run_technical_agent(overview: Dict[str, Any], tech: Dict[str, Any]) -> Dict[
     pros = []
     cons = []
 
-    rsi = tech.get("rsi", 50.0)
-    macd_trend = tech.get("macdTrend", "NEUTRAL")
-    macd_hist = tech.get("macdHist", 0.0)
-    golden_cross = tech.get("goldenCross", False)
-    death_cross = tech.get("deathCross", False)
-    sma20 = tech.get("sma20", 0.0)
-    sma50 = tech.get("sma50", 0.0)
-    sma200 = tech.get("sma200", 0.0)
-    price = overview.get("currentPrice", 0.0)
-    bb_upper = tech.get("bollingerUpper", 0.0)
-    bb_lower = tech.get("bollingerLower", 0.0)
+    rsi = tech["rsi"]
+    macd_trend = tech["macdTrend"]
+    macd_hist = tech["macdHist"]
+    golden_cross = tech["goldenCross"]
+    death_cross = tech["deathCross"]
+    sma20 = tech["sma20"]
+    sma50 = tech["sma50"]
+    sma200 = tech["sma200"]
+    price = overview["currentPrice"]
+    bb_upper = tech["bollingerUpper"]
+    bb_lower = tech["bollingerLower"]
 
     # 1. Moving Average Alignment
     if price > sma20 > sma50 > sma200:

@@ -8,6 +8,8 @@ import API_BASE_URL from "@/config";
 interface IndexItem {
   symbol: string;
   name: string;
+  source: string;
+  asOf: string;
   price: number;
   change: number;
   changePct: number;
@@ -20,11 +22,11 @@ export default function TickerTape() {
   const fetchIndices = async () => {
     try {
       const res = await fetch(`${API_BASE_URL}/api/market/indices`);
-      if (res.ok) {
-        const data = await res.json();
-        setIndices(data);
-      }
+      if (!res.ok) throw new Error("Market data unavailable");
+      const data: IndexItem[] = await res.json();
+      setIndices(data.filter(item => item.source && item.asOf));
     } catch (e) {
+      setIndices([]);
       console.error("Failed to load ticker tape", e);
     } finally {
       setLoading(false);
@@ -41,12 +43,13 @@ export default function TickerTape() {
     <div className="w-full bg-[#0d0f17] border-b border-[#1f2433] px-3 py-1.5 flex items-center justify-between text-xs font-mono overflow-x-auto no-scrollbar">
       <div className="flex items-center space-x-6 min-w-max">
         <span className="flex items-center text-[#ff9900] font-bold tracking-wider px-2 py-0.5 rounded bg-[#ff9900]/10 border border-[#ff9900]/30">
-          MARKETS LIVE
+          MARKETS
         </span>
+        {!loading && indices.length === 0 && <span>지수 조회 불가</span>}
         {indices.map((idx) => {
           const isUp = idx.change >= 0;
           return (
-            <div key={idx.symbol} className="flex items-center space-x-2">
+            <div title={`Yahoo Finance · ${idx.asOf}`} key={idx.symbol} className="flex items-center space-x-2">
               <span className="text-gray-400 font-semibold">{idx.name}</span>
               <span className="text-white font-medium">{idx.price.toLocaleString()}</span>
               <span

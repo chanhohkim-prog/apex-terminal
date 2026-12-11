@@ -8,7 +8,6 @@ import API_BASE_URL from "@/config";
 import {
   Terminal,
   Clock,
-  Radio,
   ExternalLink,
   Globe,
   Loader2,
@@ -29,19 +28,25 @@ export default function TerminalHome() {
   const [inputSymbol, setInputSymbol] = useState("");
   const [period, setPeriod] = useState("1y");
 
-  const [overview, setOverview] = useState<any>(null);
-  const [chartData, setChartData] = useState<any[]>([]);
-  const [news, setNews] = useState<any[]>([]);
-  const [committee, setCommittee] = useState<any>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
+  const [refreshCount, setRefreshCount] = useState(0);
+  const [response, setResponse] = useState<{
+    key: string; data?: any; error?: string; latency?: number;
+  } | null>(null);
+  const key = JSON.stringify([currentSymbol, period, refreshCount]);
+  const active = response?.key === key ? response : null;
+  const data = active?.data;
+  const overview = data?.overview;
+  const chartData = data?.chartData ?? [];
+  const news = data?.news ?? [];
+  const committee = data?.analysisStatus === "complete" ? data.committee : null;
+  const loading = !active;
+  const fetchLatency = active?.latency;
   const [currentTime, setCurrentTime] = useState("");
-  const [fetchLatency, setFetchLatency] = useState<number | null>(null);
 
   // Watchlist & History state
   const [watchlist, setWatchlist] = useState<string[]>([]);
   const [historyLogs, setHistoryLogs] = useState<any[]>([]);
-  const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [historySymbol, setHistorySymbol] = useState<string | null>(null);
 
   // Live Clock
   useEffect(() => {
@@ -80,39 +85,40 @@ export default function TerminalHome() {
     loadWatchlist();
   }, []);
 
-  // ⚡ ULTRA-FAST SINGLE-TRIP FETCH (With SQLite Local DB Cache)
-  const loadTickerData = async (sym: string, per: string, force: boolean = false) => {
-    if (force) setRefreshing(true);
-    else setLoading(true);
-
-    const t0 = performance.now();
-    try {
-      const url = `${API_BASE_URL}/api/analysis/deep-dive/${sym}?period=${per}&force_refresh=${force}`;
-      const res = await fetch(url);
-      if (res.ok) {
-        const data = await res.json();
-        setOverview(data.overview);
-        setChartData(data.chartData || []);
-        setNews(data.news || []);
-        setCommittee(data.committee);
-        setFetchLatency(Math.round(performance.now() - t0));
-      }
-    } catch (e) {
-      console.error("Error loading ticker analysis", e);
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  };
-
   useEffect(() => {
-    loadTickerData(currentSymbol, period);
-  }, [currentSymbol, period]);
+    const controller = new AbortController();
+    const start = performance.now();
+    async function load() {
+      try {
+        const params = new URLSearchParams({ period, force_refresh: String(refreshCount > 0) });
+        const res = await fetch(`${API_BASE_URL}/api/analysis/deep-dive/${encodeURIComponent(currentSymbol)}?${params}`,
+          { signal: controller.signal, cache: "no-store" });
+        const body = await res.json();
+        if (!res.ok) throw new Error(body.detail?.message ?? "시세를 확인할 수 없습니다.");
+        if (!body.sources?.prices?.asOf || !body.sources?.listing?.source ||
+            !["complete", "withheld"].includes(body.analysisStatus) ||
+            (body.analysisStatus === "complete" && (!body.sources.financials?.source || !body.sources.news?.source))) {
+          throw new Error("데이터 출처를 확인할 수 없습니다.");
+        }
+        if (!controller.signal.aborted) setResponse({ key, data: body, latency: Math.round(performance.now() - start) });
+      } catch (error) {
+        if (!controller.signal.aborted) setResponse({ key, error: error instanceof Error ? error.message : "조회 실패" });
+      }
+    }
+    load();
+    return () => controller.abort();
+  }, [currentSymbol, period, key, refreshCount]);
+
+  function chooseTicker(symbol: string) {
+    setRefreshCount(0);
+    setCurrentSymbol(symbol);
+    setHistorySymbol(null);
+  }
 
   // Toggle Watchlist
   const handleToggleWatchlist = async () => {
     try {
-      const res = await fetch(`${API_BASE_URL}/api/market/watchlist/${currentSymbol}`, {
+      const res = await fetch(`${API_BASE_URL}/api/market/watchlist/${encodeURIComponent(currentSymbol)}`, {
         method: "POST"
       });
       if (res.ok) {
@@ -127,11 +133,11 @@ export default function TerminalHome() {
   // Open Analysis History Modal
   const openHistoryModal = async () => {
     try {
-      const res = await fetch(`${API_BASE_URL}/api/analysis/history/${currentSymbol}`);
+      const res = await fetch(`${API_BASE_URL}/api/analysis/history/${encodeURIComponent(currentSymbol.replaceAll(".", "-"))}`);
       if (res.ok) {
         const data = await res.json();
         setHistoryLogs(data);
-        setShowHistoryModal(true);
+        setHistorySymbol(currentSymbol);
       }
     } catch (e) {
       console.error("Failed to load history", e);
@@ -142,7 +148,7 @@ export default function TerminalHome() {
     e.preventDefault();
     if (inputSymbol.trim()) {
       const sym = inputSymbol.toUpperCase().trim();
-      setCurrentSymbol(sym);
+      chooseTicker(sym);
       setInputSymbol("");
     }
   };
@@ -171,7 +177,7 @@ export default function TerminalHome() {
               <Database className="w-3.5 h-3.5" />
               <span>PERSISTENT LOCAL DB</span>
             </span>
-            {fetchLatency !== null && (
+            {fetchLatency != null && (
               <span className="flex items-center space-x-1 text-[#ff9900] bg-[#ff9900]/10 px-2 py-0.5 rounded border border-[#ff9900]/20 text-[11px]">
                 <Zap className="w-3 h-3" />
                 <span>{fetchLatency}ms</span>
@@ -190,7 +196,7 @@ export default function TerminalHome() {
               type="text"
               value={inputSymbol}
               onChange={(e) => setInputSymbol(e.target.value)}
-              placeholder="ENTER TICKER (e.g. NVDA, TSLA, AAPL) <GO>"
+              placeholder="ENTER U.S. TICKER (e.g. NVDA, AAPL) <GO>"
               className="w-full bg-[#121624] border border-[#232a40] focus:border-[#ff9900] focus:outline-none rounded pl-8 pr-16 py-1.5 text-xs text-white uppercase placeholder-gray-500 font-mono"
             />
             <button
@@ -201,6 +207,14 @@ export default function TerminalHome() {
             </button>
           </div>
         </form>
+        <button
+          onClick={openHistoryModal}
+          title="View Past AI Audit Logs"
+          className="flex items-center space-x-1.5 px-2.5 py-1.5 rounded bg-[#131724] hover:bg-[#1b2133] border border-[#22283a] text-xs font-mono text-gray-300 hover:text-white transition-colors"
+        >
+          <History className="w-3.5 h-3.5 text-[#ff9900]" />
+          <span>AUDIT LOGS</span>
+        </button>
 
         {/* Watchlist & Default Tickers */}
         <div className="flex items-center space-x-2 text-xs">
@@ -209,7 +223,7 @@ export default function TerminalHome() {
             {(watchlist.length > 0 ? watchlist.slice(0, 6) : DEFAULT_TICKERS).map((t) => (
               <button
                 key={t}
-                onClick={() => setCurrentSymbol(t)}
+                onClick={() => chooseTicker(t)}
                 className={`px-2 py-0.5 rounded transition-colors ${
                   currentSymbol === t
                     ? "bg-[#ff9900] text-black font-bold"
@@ -228,6 +242,21 @@ export default function TerminalHome() {
         </div>
       </header>
 
+      {active?.error && (
+        <div role="alert" className="px-4 py-3 text-amber-300">
+          {currentSymbol} · {active.error}
+          <button className="ml-3 underline" onClick={() => setRefreshCount(n => n + 1)}>다시 조회</button>
+        </div>
+      )}
+      {data && (
+        <div className="flex flex-wrap gap-4 px-4 py-2 text-xs text-gray-300">
+          <a href={data.sources.listing.source} target="_blank" rel="noreferrer">종목 목록 · Nasdaq Trader</a>
+          <a href={`${data.sources.prices.source}?range=${period}&interval=1d`} target="_blank" rel="noreferrer">시세 · Yahoo Finance</a>
+          {data.sources.financials && <a href={data.sources.financials.filingUrl} target="_blank" rel="noreferrer">
+            SEC 10-K · 회계연도 말 {data.sources.financials.asOf}
+          </a>}
+        </div>
+      )}
       {/* 3. Ticker Overview Headline Card */}
       {overview && (
         <section className="bg-[#0c0f1a] border-b border-[#1b2133] px-4 py-2.5 font-mono">
@@ -251,7 +280,7 @@ export default function TerminalHome() {
                     {overview.name}
                   </span>
                   <span className="text-[10px] bg-[#1a2033] text-gray-300 px-2 py-0.5 rounded border border-[#2c3552]">
-                    {overview.sector} // {overview.industry}
+                    USD · {data.sources.prices.asOf}
                   </span>
 
                   {/* DB Cache Badge */}
@@ -267,7 +296,7 @@ export default function TerminalHome() {
                   <span className="text-3xl font-black text-white">
                     ${overview.currentPrice?.toFixed(2)}
                   </span>
-                  <span
+                  {overview.change != null && <span
                     className={`flex items-center space-x-1 font-bold text-sm ${
                       isUp ? "text-[#00ff66]" : "text-[#ff3344]"
                     }`}
@@ -278,7 +307,7 @@ export default function TerminalHome() {
                       {overview.change?.toFixed(2)} ({isUp ? "+" : ""}
                       {overview.changePct?.toFixed(2)}%)
                     </span>
-                  </span>
+                  </span>}
                 </div>
               </div>
             </div>
@@ -293,27 +322,27 @@ export default function TerminalHome() {
                   </span>
                 </div>
                 <div>
-                  <span className="text-gray-500 block text-[10px]">P/E (TTM)</span>
-                  <span className="text-white font-bold">{overview.peRatio ? `${overview.peRatio}x` : "N/A"}</span>
+                  <span className="text-gray-500 block text-[10px]">P/E (last fiscal year)</span>
+                  <span className="text-white font-bold">{data.fundamentalMetrics?.fiscalYearPE != null ? `${data.fundamentalMetrics.fiscalYearPE}x` : "N/A"}</span>
                 </div>
                 <div>
-                  <span className="text-gray-500 block text-[10px]">FORWARD P/E</span>
-                  <span className="text-white font-bold">{overview.forwardPE ? `${overview.forwardPE}x` : "N/A"}</span>
+                  <span className="text-gray-500 block text-[10px]">FY REVENUE GROWTH</span>
+                  <span className="text-white font-bold">{data.fundamentalMetrics ? `${data.fundamentalMetrics.revenueGrowth}%` : "N/A"}</span>
                 </div>
                 <div>
-                  <span className="text-gray-500 block text-[10px]">BETA</span>
-                  <span className="text-white font-bold">{overview.beta || "1.0"}</span>
+                  <span className="text-gray-500 block text-[10px]">FY NET MARGIN</span>
+                  <span className="text-white font-bold">{data.fundamentalMetrics ? `${data.fundamentalMetrics.profitMargins}%` : "N/A"}</span>
                 </div>
                 <div>
                   <span className="text-gray-500 block text-[10px]">52W HIGH / LOW</span>
                   <span className="text-white font-bold">
-                    ${overview.fiftyTwoWeekHigh} / ${overview.fiftyTwoWeekLow}
+                    {overview.fiftyTwoWeekHigh ?? "N/A"} / {overview.fiftyTwoWeekLow ?? "N/A"}
                   </span>
                 </div>
                 <div>
-                  <span className="text-gray-500 block text-[10px]">CONSENSUS</span>
+                  <span className="text-gray-500 block text-[10px]">FY DILUTED EPS</span>
                   <span className="text-[#ff9900] font-bold">
-                    {overview.recommendationKey || "BUY"}
+                    {data.fundamentalMetrics?.annualDilutedEPS ?? "N/A"}
                   </span>
                 </div>
               </div>
@@ -321,21 +350,14 @@ export default function TerminalHome() {
               {/* Force Refresh & History Buttons */}
               <div className="flex items-center space-x-2 pl-4 border-l border-[#1b2133]">
                 <button
-                  onClick={() => loadTickerData(currentSymbol, period, true)}
-                  disabled={refreshing}
+                  onClick={() => setRefreshCount(n => n + 1)}
+                  disabled={loading}
                   title="Force Live Network Sync"
                   className="p-2 rounded bg-[#131724] hover:bg-[#1b2133] border border-[#22283a] text-gray-300 hover:text-[#ff9900] transition-colors"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin text-[#ff9900]" : ""}`} />
+                  <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin text-[#ff9900]" : ""}`} />
                 </button>
-                <button
-                  onClick={openHistoryModal}
-                  title="View Past AI Audit Logs"
-                  className="flex items-center space-x-1.5 px-2.5 py-1.5 rounded bg-[#131724] hover:bg-[#1b2133] border border-[#22283a] text-xs font-mono text-gray-300 hover:text-white transition-colors"
-                >
-                  <History className="w-3.5 h-3.5 text-[#ff9900]" />
-                  <span>AUDIT LOGS</span>
-                </button>
+
               </div>
             </div>
           </div>
@@ -350,7 +372,7 @@ export default function TerminalHome() {
             <PriceChart
               symbol={currentSymbol}
               chartData={chartData}
-              onPeriodChange={(newPeriod) => setPeriod(newPeriod)}
+              onPeriodChange={(newPeriod) => { setRefreshCount(0); setPeriod(newPeriod); }}
               currentPeriod={period}
             />
           </div>
@@ -362,11 +384,12 @@ export default function TerminalHome() {
                 <Globe className="w-4 h-4 text-[#ff9900]" />
                 <span>TERMINAL WIRE NEWS // {currentSymbol}</span>
               </div>
-              <span className="text-[10px] text-gray-500">LIVE HEADLINE NLP</span>
+              <span className="text-[10px] text-gray-500">Yahoo Finance</span>
             </div>
 
             <div className="space-y-2 max-h-[200px] overflow-y-auto pr-1">
-              {news.map((item, idx) => (
+              {!loading && !news.length && <p className="text-xs text-gray-400">확인된 기사가 없습니다.</p>}
+              {news.map((item: any, idx: number) => (
                 <div
                   key={idx}
                   className="bg-[#090b12] hover:bg-[#121625] transition-colors p-2 rounded border border-[#1a1f2e] flex items-start justify-between gap-3 text-xs"
@@ -413,14 +436,14 @@ export default function TerminalHome() {
             <AgentCommittee committee={committee} />
           ) : (
             <div className="text-center p-8 text-gray-500 font-mono">
-              No Committee analysis available.
+              {data?.issues?.length ? (<><strong>투자 의견 보류</strong>{data.issues.map((issue: { code: string; message: string }, i: number) => <p key={i} className="mt-2">{issue.message}</p>)}</>) : "투자 의견이 없습니다."}
             </div>
           )}
         </div>
       </main>
 
       {/* 5. Analysis History Audit Modal */}
-      {showHistoryModal && (
+      {historySymbol === currentSymbol && (
         <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="bg-[#0f121b] border border-[#22293d] rounded-xl max-w-2xl w-full max-h-[80vh] flex flex-col shadow-2xl font-mono">
             <div className="p-4 border-b border-[#1f2638] flex items-center justify-between">
@@ -429,7 +452,7 @@ export default function TerminalHome() {
                 <span>AI AUDIT TRAIL // {currentSymbol}</span>
               </div>
               <button
-                onClick={() => setShowHistoryModal(false)}
+                onClick={() => setHistorySymbol(null)}
                 className="text-gray-400 hover:text-white p-1"
               >
                 <X className="w-5 h-5" />
@@ -450,14 +473,14 @@ export default function TerminalHome() {
                     <div className="flex items-center justify-between">
                       <span className="text-gray-400 font-medium">{log.timeFormatted}</span>
                       <span className="font-bold text-[#ff9900]">
-                        SCORE: {log.score}/100
+                        {log.trustStatus === "sourced_inputs" ? `SCORE: ${log.score}/100` : "과거 기록 · 출처 미검증"}
                       </span>
                     </div>
-                    <div className="flex items-center justify-between border-t border-[#1a2030] pt-2 text-gray-300">
+                    {log.trustStatus === "sourced_inputs" && (<div className="flex items-center justify-between border-t border-[#1a2030] pt-2 text-gray-300">
                       <span>DECISION: <strong className="text-white">{log.recommendation}</strong></span>
-                      <span>TARGET: <strong className="text-white">${log.targetPrice}</strong></span>
-                      <span>EXP. RETURN: <strong className="text-[#00ff66]">{log.expectedReturn}%</strong></span>
-                    </div>
+                      <span>DCF VALUE: <strong className="text-white">${log.targetPrice}</strong></span>
+                      <span>MODEL UPSIDE: <strong className="text-[#00ff66]">{log.expectedReturn}%</strong></span>
+                    </div>)}
                   </div>
                 ))
               )}

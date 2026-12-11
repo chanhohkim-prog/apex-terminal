@@ -13,11 +13,8 @@ def market_indices():
 @router.get("/overview/{symbol}")
 def ticker_overview(symbol: str):
     """Returns high-level statistics and valuation multiples."""
-    try:
-        bundle = fetch_ticker_bundle(symbol)
-        return bundle["overview"]
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to fetch overview: {str(e)}")
+    bundle = fetch_ticker_bundle(symbol)
+    return {**bundle["overview"], "prices": bundle["priceSource"], "listing": bundle["listing"]}
 
 @router.get("/history/{symbol}")
 def historical_chart(
@@ -26,19 +23,12 @@ def historical_chart(
     interval: str = Query("1d", regex="^(1d|1wk|1mo)$")
 ):
     """Returns OHLCV historical candlestick/line data."""
-    try:
-        bundle = fetch_ticker_bundle(symbol, range_period=period)
-        return bundle["chartBars"]
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to fetch history: {str(e)}")
+    return fetch_ticker_bundle(symbol, range_period=period, interval=interval)["chartBars"]
 
 @router.get("/news/{symbol}")
 def ticker_news(symbol: str):
     """Returns company news headlines."""
-    try:
-        return get_ticker_news(symbol)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to fetch news: {str(e)}")
+    return get_ticker_news(symbol)
 
 # Watchlist endpoints
 @router.get("/watchlist")

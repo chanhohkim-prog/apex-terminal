@@ -30,7 +30,7 @@ export default function PriceChart({
 
   const { minPrice, maxPrice, maxVolume } = useMemo(() => {
     if (!chartData || chartData.length === 0) {
-      return { minPrice: 0, maxPrice: 100, maxVolume: 1000 };
+      return { minPrice: 0, maxPrice: 0, maxVolume: 0 };
     }
     let min = Infinity;
     let max = -Infinity;
@@ -61,7 +61,7 @@ export default function PriceChart({
     if (!chartData || chartData.length === 0) return "";
     return chartData
       .map((d, i) => {
-        const x = (i / (chartData.length - 1)) * width;
+        const x = (i / Math.max(1, chartData.length - 1)) * width;
         const y = chartHeight - ((d.close - minPrice) / priceRange) * chartHeight;
         return `${x},${y}`;
       })
@@ -146,6 +146,7 @@ export default function PriceChart({
         }}
         onMouseLeave={() => setHoverIndex(null)}
       >
+        {chartData.length === 0 && <p className="text-xs text-gray-400">표시할 시세가 없습니다.</p>}
         <svg
           viewBox={`0 0 ${width} ${height}`}
           className="w-full h-full overflow-visible"
@@ -241,16 +242,16 @@ export default function PriceChart({
           {hoverIndex !== null && chartData[hoverIndex] && (
             <>
               <line
-                x1={(hoverIndex / (chartData.length - 1)) * width}
+                x1={(hoverIndex / Math.max(1, chartData.length - 1)) * width}
                 y1={0}
-                x2={(hoverIndex / (chartData.length - 1)) * width}
+                x2={(hoverIndex / Math.max(1, chartData.length - 1)) * width}
                 y2={height}
                 stroke="#ff9900"
                 strokeDasharray="3 3"
                 strokeWidth="1"
               />
               <circle
-                cx={(hoverIndex / (chartData.length - 1)) * width}
+                cx={(hoverIndex / Math.max(1, chartData.length - 1)) * width}
                 cy={chartHeight - ((chartData[hoverIndex].close - minPrice) / priceRange) * chartHeight}
                 r="4.5"
                 fill="#ff9900"
@@ -262,11 +263,11 @@ export default function PriceChart({
         </svg>
 
         {/* Y-axis price labels on the right edge */}
-        <div className="absolute right-1 top-2 bottom-16 flex flex-col justify-between text-[10px] font-mono text-gray-500 pointer-events-none">
+        {chartData.length > 0 && (<div className="absolute right-1 top-2 bottom-16 flex flex-col justify-between text-[10px] font-mono text-gray-500 pointer-events-none">
           <span>${maxPrice.toFixed(1)}</span>
           <span>${((maxPrice + minPrice) / 2).toFixed(1)}</span>
           <span>${minPrice.toFixed(1)}</span>
-        </div>
+        </div>)}
       </div>
     </div>
   );

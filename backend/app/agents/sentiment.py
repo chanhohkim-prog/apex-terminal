@@ -48,17 +48,6 @@ def run_sentiment_agent(overview: Dict[str, Any], news: List[Dict[str, Any]]) ->
         net_sentiment = (bullish_count - bearish_count) / total_tagged
         score += int(net_sentiment * 25)
 
-    # 2. Wall Street Consensus
-    consensus = overview.get("recommendationKey", "NONE")
-    opinions_num = overview.get("numberOfAnalystOpinions", 0)
-
-    if consensus in ["STRONG_BUY", "BUY"]:
-        score += 15
-    elif consensus in ["OVERPERFORM"]:
-        score += 10
-    elif consensus in ["UNDERPERFORM", "SELL"]:
-        score -= 15
-
     score = max(10, min(95, score))
 
     if score >= 65:
@@ -72,16 +61,13 @@ def run_sentiment_agent(overview: Dict[str, Any], news: List[Dict[str, Any]]) ->
     cons = []
     if bullish_count > 0:
         pros.append(f"최근 {len(news)}개 주요 뉴스 중 {bullish_count}건의 긍정적 촉매제(호재) 포착")
-    if consensus in ["BUY", "STRONG_BUY"]:
-        pros.append(f"월가 투자은행(IB) {opinions_num}개 기관의 평균 투자의견: '{consensus}'")
     if bearish_count > 0:
         cons.append(f"최근 뉴스 중 {bearish_count}건의 우려/악재 헤드라인 감지")
 
     report = (
         f"【센티먼트 & 뉴스 분석 총평】\n"
         f"최신 주요 뉴스 {len(news)}건 중 긍정 헤드라인 {bullish_count}건, 부정 헤드라인 {bearish_count}건으로 집계되었습니다. "
-        f"월스트리트 {opinions_num}개 기관의 컨센서스는 '{consensus}'이며, "
-        f"시장 전반의 심리는 {verdict} 상태를 유지하고 있습니다."
+        f"이 헤드라인들의 키워드 분류 결과는 {verdict}입니다."
     )
 
     return {
@@ -90,7 +76,7 @@ def run_sentiment_agent(overview: Dict[str, Any], news: List[Dict[str, Any]]) ->
         "verdict": verdict,
         "bullishArticles": bullish_count,
         "bearishArticles": bearish_count,
-        "analystConsensus": consensus,
+        "analystConsensus": None,
         "pros": pros,
         "cons": cons,
         "report": report,
