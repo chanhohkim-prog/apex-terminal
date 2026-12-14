@@ -1,6 +1,7 @@
 """Transport, timestamps and errors shared by the free public data sources."""
 import math
 import os
+import re
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -52,3 +53,34 @@ def recent_epoch(value, max_age):
 
 def iso(timestamp):
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
+
+
+def download_xml(url):
+    """Read a public SEC XML file, with a limit on decompressed bytes and no redirects."""
+    limit = 20 * 1024 * 1024
+    body = bytearray()
+    try:
+        with requests.get(url, headers=HEADERS, timeout=(10, 15), stream=True,
+                          allow_redirects=False) as response:
+            if response.status_code != 200:
+                exc = unavailable(url)
+                exc.detail["upstreamStatus"] = response.status_code
+                raise exc
+            for part in response.iter_content(65536):
+                if len(body) + len(part) > limit:
+                    raise unavailable(url)
+                body.extend(part)
+        # The older EDGAR Atom feed uses Latin-1. Neither accepted encoding
+        # can conceal a DTD in a multibyte representation.
+        if not body.strip() or b"\x00" in body or b"<!DOCTYPE" in body or b"<!ENTITY" in body:
+            raise unavailable(url)
+        if body.startswith((b"<?xml", b"\xef\xbb\xbf<?xml")):
+            declaration = body[:512].partition(b"?>")
+            if not declaration[1]:
+                raise unavailable(url)
+            encoding = re.search(br"""encoding\s*=\s*['"]([^'"]+)['"]""", declaration[0], re.I)
+            if encoding and encoding[1].lower() not in (b"utf-8", b"iso-8859-1"):
+                raise unavailable(url)
+        return bytes(body)
+    except (requests.RequestException, ValueError) as exc:
+        raise unavailable(url) from exc

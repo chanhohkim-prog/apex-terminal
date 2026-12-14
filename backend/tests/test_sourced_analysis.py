@@ -20,6 +20,7 @@ _sandbox = tempfile.TemporaryDirectory()
 with patch.dict(os.environ, APEX_DB_PATH=str(Path(_sandbox.name) / "bootstrap.db")):
     from app import data_fetcher, database, financials, listings, market_history
     from app.main import app
+    from app.sources import unavailable
 
 DAY = 86400
 DEEP = "/api/analysis/deep-dive/"
@@ -356,6 +357,142 @@ class SourcedAnalysis(unittest.TestCase):
         self.assertEqual(self.withheld("insufficient_news")["news"], [])
         self.responses[data_fetcher.NEWS] = requests.Timeout()
         self.withheld("provider_unavailable")
+
+    def test_listing_lookup_survives_price_outage_without_guessing_a_quote(self):
+        self.responses[data_fetcher.CHART + "ABC"] = requests.Timeout()
+        reply = self.client.get("/api/market/listing/ABC").json()
+        self.assertEqual(reply["listing"]["securityType"], "common_stock")
+        self.get.assert_called_once()
+        error = self.client.get(DEEP + "ABC")
+        self.assertEqual(error.status_code, 503)
+        self.assertEqual(error.json()["detail"]["listing"], reply["listing"])
+        self.assertNotIn("overview", error.json())
+        self.assertEqual(self.history(), [])
+
+    def test_multi_ticker_issuer_is_useful_even_without_a_per_share_basis(self):
+        self.responses[financials.TICKERS]["data"].append(["ABC-B", 1234])
+        data = self.withheld("unverified_share_basis")
+        self.assertEqual(data["coverage"]["mode"], "issuer")
+        self.assertEqual(data["issuerMetrics"]["revenueGrowthPct"], 11.11)
+        self.assertEqual(data["issuerMetrics"]["freeCashFlow"], 40)
+        self.assertEqual(data["sources"]["financials"]["issuerTickerCount"], 2)
+        self.assertNotIn("dilutedEPS", data["financialInputs"])
+        self.assertIsNone(data["fundamentalMetrics"])
+
+    def test_adr_retains_foreign_statement_without_a_usd_valuation(self):
+        self.responses[listings.DIRECTORY] = directory().replace("ABC Common Stock", "ABC American Depositary Shares")
+        for fact in self.responses[SEC]["facts"]["us-gaap"].values():
+            units = fact["units"]
+            for unit in list(units):
+                rows = units.pop(unit)
+                for row in rows:
+                    row["form"] = "20-F"
+                units[unit.replace("USD", "CNY")] = rows
+        data = self.withheld("unverified_share_basis")
+        self.assertEqual(data["coverage"]["securityType"], "adr")
+        self.assertEqual(data["sources"]["financials"]["currency"], "CNY")
+        self.assertEqual(data["overview"]["currency"], "USD")
+        self.assertEqual(data["issuerMetrics"]["netMarginPct"], 20)
+        self.assertIsNone(data["fundamentalMetrics"])
+
+    def test_incomplete_statements_preserve_supported_ratios(self):
+        del self.responses[SEC]["facts"]["us-gaap"]["PaymentsToAcquirePropertyPlantAndEquipment"]
+        data = self.withheld("insufficient_fundamentals")
+        self.assertEqual(data["issuerMetrics"]["netMarginPct"], 20)
+        self.assertNotIn("freeCashFlow", data["issuerMetrics"])
+        self.assertIsNone(data["fundamentalMetrics"])
+        self.assertEqual(data["coverage"]["mode"], "issuer")
+
+    def test_fund_returns_and_price_returns_are_independent(self):
+        self.responses[listings.DIRECTORY] = directory().replace("ABC Common Stock", "ABC ETF")
+        source = {"source": "https://www.sec.gov/fund.xml", "form": "NPORT-P", "currency": "USD"}
+        with patch("app.routers.analysis.get_fund_metrics",
+                   return_value=({"netAssets": 3000, "classReturn3mPct": 8}, source)) as get_report:
+            data = self.withheld("valuation_not_applicable")
+        get_report.assert_called_once_with("ABC", False)
+        self.assertEqual(data["coverage"]["mode"], "fund")
+        self.assertEqual(data["fundMetrics"]["classReturn3mPct"], 8)
+        self.assertEqual(data["marketMetrics"]["priceReturnPct"], 0)
+        self.assertEqual(data["marketMetrics"]["sessions"], 210)
+        self.assertEqual(data["marketMetrics"]["maxDrawdownPct"], 0)
+        self.assertEqual(data["marketMetrics"]["averageDailyVolume"], 1000)
+        self.assertNotIn("financials", data["sources"])
+        self.assertIsNone(data["fundamentalMetrics"])
+        self.assertFalse(any(c.args[0] == SEC for c in self.get.call_args_list))
+
+    def test_missing_fund_report_keeps_market_evidence(self):
+        self.responses[listings.DIRECTORY] = directory().replace("ABC Common Stock", "ABC ETF")
+        with patch("app.routers.analysis.get_fund_metrics", side_effect=unavailable("SEC")):
+            data = self.withheld("provider_unavailable")
+        self.assertEqual(data["coverage"]["mode"], "market")
+        self.assertIsNone(data["fundMetrics"])
+        self.assertNotIn("fund", data["sources"])
+        self.assertTrue(data["marketMetrics"])
+
+    def test_non_equity_instruments_never_inherit_a_common_stock_verdict(self):
+        for label, kind in (("ETN", "etn"), ("Preferred Shares", "preferred"),
+                            ("Warrants", "warrant"), ("Units", "unit"),
+                            ("Rights", "right"), ("Senior Notes due 2030", "debt")):
+            with self.subTest(kind=kind):
+                listings._directory = None
+                self.responses[listings.DIRECTORY] = directory().replace("ABC Common Stock", "ABC " + label)
+                data = self.withheld("valuation_not_applicable")
+                self.assertEqual(data["coverage"]["securityType"], kind)
+                self.assertEqual(data["coverage"]["mode"], "market")
+                self.assertIsNone(data["financialInputs"])
+                self.assertIsNone(data["fundamentalMetrics"])
+                self.assertIsNone(data["fundMetrics"])
+        self.assertFalse(any(c.args[0] in (SEC, financials.TICKERS) for c in self.get.call_args_list))
+
+    def test_preferred_fallback_does_not_query_a_common_share_class(self):
+        self.responses[listings.DIRECTORY] = directory().replace("Y|ABC|ABC Common Stock", "Y|ABC$A|ABC Preferred")
+        self.responses[market_history.BASE + "ABC-A/1d"] = self.backup_rows(symbol="ABC-A")
+        data = self.client.get(DEEP + "ABC$A").json()
+        self.assertEqual(data["symbol"], "ABC-PA")
+        self.assertEqual(data["sources"]["prices"]["providerSymbol"], "ABC-A")
+        self.assertEqual(data["coverage"]["securityType"], "preferred")
+        self.assertNotIn("priceReturnPct", data["marketMetrics"])
+        self.assertIsNone(data["committee"])
+        self.assertFalse(any("ABC.A/1d" in c.args[0] for c in self.get.call_args_list))
+
+    def test_single_daily_observation_uses_longer_series_only_if_last_quote_matches(self):
+        raw = chart(1)
+        result = raw["chart"]["result"][0]
+        result["meta"]["regularMarketTime"] -= DAY
+        result["timestamp"][0] -= DAY
+        self.responses[data_fetcher.CHART + "ABC"] = raw
+        self.responses[market_history.BASE + "ABC/1d"] = self.backup_rows()
+        data = self.withheld("insufficient_history")
+        self.assertEqual(len(data["chartData"]), 1)
+        self.assertEqual(data["sources"]["prices"]["provider"], "Yahoo Finance")
+        result["meta"]["regularMarketPrice"] = 104
+        data = self.client.get(DEEP + "ABC?force_refresh=true").json()
+        self.assertEqual(len(data["chartData"]), 10)
+        self.assertEqual(data["sources"]["prices"]["provider"], "Market History")
+        self.assertNotIn("priceReturnPct", data["marketMetrics"])
+        self.assertIsNone(data["committee"])
+
+    def test_short_market_window_does_not_invent_volatility(self):
+        raw = chart(3)
+        raw["chart"]["result"][0]["indicators"]["quote"][0]["close"] = [70, 71, 74]
+        self.responses[data_fetcher.CHART + "ABC"] = raw
+        data = self.withheld("insufficient_history")
+        market = data["marketMetrics"]
+        self.assertEqual(market["priceReturnPct"], 5.71)
+        self.assertNotIn("annualizedVolatilityPct", market)
+        self.assertNotIn("maxDrawdownPct", market)
+
+    def test_split_slices_the_price_window_and_gaps_suppress_return(self):
+        result = self.responses[data_fetcher.CHART+"ABC"]["chart"]["result"][0]
+        result["events"] = {"splits": {"s": {"date": result["timestamp"][-7]}}}
+        data = self.withheld("unverified_share_basis")
+        self.assertEqual(data["marketMetrics"]["sessions"], 7)
+        self.assertFalse(data["technicalIndicators"])
+        result["indicators"]["quote"][0]["volume"][-3] = None
+        data = self.client.get(DEEP+"ABC?force_refresh=true").json()
+        self.assertIsNone(data["marketMetrics"])
+        self.assertIsNone(data["committee"])
+        self.assertFalse(self.history())
 
     def test_market_tape_never_uses_placeholder_prices(self):
         self.assertEqual(self.client.get("/api/market/indices").json(), [])

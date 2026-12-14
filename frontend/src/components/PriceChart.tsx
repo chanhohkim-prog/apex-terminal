@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useMemo } from "react";
-import { Maximize2, Activity } from "lucide-react";
+import { Activity } from "lucide-react";
 
 interface BarData {
   time: string;
@@ -17,6 +17,11 @@ interface PriceChartProps {
   chartData: BarData[];
   onPeriodChange: (period: string) => void;
   currentPeriod: string;
+}
+
+export function formatPrice(value: number) {
+  const precision = Math.abs(value) >= 1 ? 2 : Math.abs(value) >= 0.01 ? 4 : 6;
+  return value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: precision });
 }
 
 export default function PriceChart({
@@ -56,6 +61,7 @@ export default function PriceChart({
   const chartHeight = 260;
   const volumeHeight = 60;
   const priceRange = maxPrice - minPrice || 1;
+  const axisDecimals = Math.min(6, Math.max(2, 1 - Math.floor(Math.log10(priceRange))));
 
   const points = useMemo(() => {
     if (!chartData || chartData.length === 0) return "";
@@ -77,27 +83,27 @@ export default function PriceChart({
     <div className="bg-[#0f1118] border border-[#1e2333] rounded-lg p-4 flex flex-col h-full">
       {/* Chart Header Bar */}
       <div className="flex flex-wrap items-center justify-between pb-3 mb-2 border-b border-[#1b1f2e] gap-2">
-        <div className="flex items-center space-x-3">
+        <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center space-x-1.5 bg-[#ff9900]/10 border border-[#ff9900]/30 px-2 py-0.5 rounded text-xs font-mono text-[#ff9900]">
             <Activity className="w-3.5 h-3.5" />
             <span className="font-bold">{symbol} TECHNICAL CHART</span>
           </div>
 
-          {activeBar && (
-            <div className="hidden sm:flex items-center space-x-3 text-xs font-mono text-gray-400">
+          {activeBar && chartData.length > 1 && (
+            <div className="hidden sm:flex flex-wrap items-center gap-x-3 text-xs font-mono text-gray-400">
               <span>DATE: <strong className="text-white">{activeBar.time}</strong></span>
-              <span>O: <strong className="text-white">${activeBar.open}</strong></span>
-              <span>H: <strong className="text-white">${activeBar.high}</strong></span>
-              <span>L: <strong className="text-white">${activeBar.low}</strong></span>
-              <span>C: <strong className="text-[#ff9900]">${activeBar.close}</strong></span>
-              <span>VOL: <strong className="text-gray-300">{(activeBar.volume / 1e6).toFixed(1)}M</strong></span>
+              <span>O: <strong className="text-white">${formatPrice(activeBar.open)}</strong></span>
+              <span>H: <strong className="text-white">${formatPrice(activeBar.high)}</strong></span>
+              <span>L: <strong className="text-white">${formatPrice(activeBar.low)}</strong></span>
+              <span>C: <strong className="text-[#ff9900]">${formatPrice(activeBar.close)}</strong></span>
+              <span>VOL: <strong className="text-gray-300">{activeBar.volume.toLocaleString("en-US")}</strong></span>
             </div>
           )}
         </div>
 
         {/* Controls: Chart Type & Period */}
-        <div className="flex items-center space-x-2 text-xs font-mono">
-          <div className="flex rounded border border-[#262c3f] overflow-hidden">
+        <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+          {chartData.length > 1 && <div className="flex rounded border border-[#262c3f] overflow-hidden">
             <button
               onClick={() => setChartType("area")}
               className={`px-2 py-0.5 transition-colors ${
@@ -114,7 +120,7 @@ export default function PriceChart({
             >
               CANDLE
             </button>
-          </div>
+          </div>}
 
           <div className="flex rounded border border-[#262c3f] overflow-hidden">
             {["1mo", "3mo", "6mo", "1y"].map((p) => (
@@ -134,7 +140,19 @@ export default function PriceChart({
         </div>
       </div>
 
-      {/* SVG Interactive Canvas */}
+      {/* A single observation cannot support a line or an area between sessions. */}
+      {chartData.length === 1 ? (
+        <div className="py-4 text-sm">
+          <p className="text-gray-300">{activeBar.time} · 확인된 일봉이 하나여서 가격 추세를 표시할 수 없습니다.</p>
+          <dl className="mt-4 grid grid-cols-2 sm:grid-cols-3 gap-4 font-mono text-xs">
+            <div><dt>시가</dt><dd>${formatPrice(activeBar.open)}</dd></div>
+            <div><dt>고가</dt><dd>${formatPrice(activeBar.high)}</dd></div>
+            <div><dt>저가</dt><dd>${formatPrice(activeBar.low)}</dd></div>
+            <div><dt>종가</dt><dd>${formatPrice(activeBar.close)}</dd></div>
+            <div><dt>거래량</dt><dd>{activeBar.volume.toLocaleString("en-US")}</dd></div>
+          </dl>
+        </div>
+      ) : (
       <div
         className="relative flex-1 min-h-[300px] w-full cursor-crosshair select-none"
         onMouseMove={(e) => {
@@ -264,11 +282,12 @@ export default function PriceChart({
 
         {/* Y-axis price labels on the right edge */}
         {chartData.length > 0 && (<div className="absolute right-1 top-2 bottom-16 flex flex-col justify-between text-[10px] font-mono text-gray-500 pointer-events-none">
-          <span>${maxPrice.toFixed(1)}</span>
-          <span>${((maxPrice + minPrice) / 2).toFixed(1)}</span>
-          <span>${minPrice.toFixed(1)}</span>
+          <span>${maxPrice.toFixed(axisDecimals)}</span>
+          <span>${((maxPrice + minPrice) / 2).toFixed(axisDecimals)}</span>
+          <span>${minPrice.toFixed(axisDecimals)}</span>
         </div>)}
       </div>
+      )}
     </div>
   );
 }
