@@ -48,7 +48,7 @@ def read_chart(symbol, period, interval):
         current = price(meta["regularMarketPrice"])
         as_of = meta["regularMarketTime"]
         if (meta["symbol"] != symbol or meta["dataGranularity"] != interval
-                or not current or not number(as_of) or as_of <= 0):
+                or not meta.get("currency") or not current or not number(as_of) or as_of <= 0):
             raise ValueError("Invalid quote")
         times = result["timestamp"]
         quotes = result["indicators"]["quote"][0]
@@ -117,7 +117,7 @@ def read_chart(symbol, period, interval):
         raise unavailable(url) from exc
 
 
-def load_prices(symbol, period, interval, name):
+def load_prices(symbol, period, interval, listing):
     primary = None
     primary_error = None
     try:
@@ -125,17 +125,29 @@ def load_prices(symbol, period, interval, name):
         if not recent_epoch(primary["quoteTime"], 5 * DAY):
             raise DataError("stale_quote", "제공처의 최근 시세가 유효 기간을 벗어났습니다.",
                             primary["priceSource"]["source"], asOf=primary["priceSource"]["asOf"])
-        if primary["chartBars"] and not primary["priceSource"].get("awaitingLatestBar"):
+        # A newly listed or thinly traded warrant may have only a single
+        # Yahoo point despite a longer, independently observed daily series.
+        if (len(primary["chartBars"]) >= (2 if interval == "1d" else 1)
+                and not primary["priceSource"].get("awaitingLatestBar")):
             return primary
     except DataError as exc:
         primary, primary_error = None, exc
     try:
-        backup = read_market_history(symbol, period, interval, name)
+        instrument = listing["marketHistorySymbol"]
+        if not instrument:
+            raise DataError("unverified_provider_symbol", "대체 제공처의 종목 코드를 확인할 수 없습니다.",
+                            listing["source"], 422)
+        backup = read_market_history(symbol, period, interval, listing["name"], instrument)
     except DataError as exc:
         if primary is not None:
             return primary  # The observed quote and earlier complete bars remain usable.
         primary_error.detail["fallback"] = exc.detail
         raise primary_error from exc
+    if primary is not None and len(primary["chartBars"]) == 1 and not primary["priceSource"].get("awaitingLatestBar"):
+        if (len(backup["chartBars"]) < 2 or backup["incompleteBars"]
+                or backup["priceSource"]["asOf"] != market_date(primary["quoteTime"])
+                or backup["overview"]["currentPrice"] != primary["overview"]["currentPrice"]):
+            return primary
     if primary is not None and backup["priceSource"]["asOf"] < market_date(primary["quoteTime"]):
         # Keep the newer actual quote. Never splice two providers' OHLCV or replace it
         # with yesterday's close. If Yahoo supplied zero bars, use the labelled backup.
@@ -153,6 +165,10 @@ def fetch_ticker_bundle(symbol, range_period="1y", force_refresh=False, interval
     except (ValueError, sqlite3.Error):
         log.exception("Could not read price cache")
         cached = None
+    if cached and (cached["overview"]["symbol"] != symbol or
+                   (cached["priceSource"].get("provider") == "Market History" and
+                    cached["priceSource"].get("providerSymbol") != listing["marketHistorySymbol"])):
+        cached = None
     ttl = DB_CACHE_TTL_SECONDS
     if cached and (cached["priceSource"].get("limitedHistory") or cached["priceSource"].get("awaitingLatestBar")):
         ttl = 30
@@ -162,18 +178,22 @@ def fetch_ticker_bundle(symbol, range_period="1y", force_refresh=False, interval
         bundle["overview"].update(isDbCached=True, cacheAgeSeconds=round(time.time()-cached["fetchedAt"], 1))
     else:
         try:
-            bundle = load_prices(symbol, range_period, interval, listing["name"])
+            bundle = load_prices(symbol, range_period, interval, listing)
         except DataError as exc:
+            exc.detail.update(symbol=symbol, listing=listing)
             if cached and not fresh and exc.detail["code"] == "provider_unavailable":
                 raise DataError("stale_cache", "시세 갱신에 실패했고 저장된 시세가 만료되었습니다.",
                                 cached["priceSource"]["source"], asOf=cached["priceSource"]["asOf"],
-                                fetchedAt=cached["priceSource"]["fetchedAt"], cause=exc.detail["code"]) from exc
+                                fetchedAt=cached["priceSource"]["fetchedAt"], cause=exc.detail["code"],
+                                symbol=symbol, listing=listing) from exc
             raise
     if not recent_epoch(bundle["quoteTime"], 5 * DAY):
         raise DataError("stale_quote", "제공처의 최근 시세가 유효 기간을 벗어났습니다.",
-                        bundle["priceSource"]["source"], asOf=bundle["priceSource"]["asOf"])
+                        bundle["priceSource"]["source"], asOf=bundle["priceSource"]["asOf"],
+                        symbol=symbol, listing=listing)
     if bundle["overview"]["currency"] != "USD":
-        raise DataError("unsupported_currency", "USD 시세만 분석할 수 있습니다.", CHART, 422)
+        raise DataError("unsupported_currency", "USD 시세만 분석할 수 있습니다.", CHART, 422,
+                        symbol=symbol, listing=listing)
     for field in ("sector", "industry", "marketCap", "peRatio", "forwardPE", "pegRatio", "beta",
                   "dividendYield", "targetMeanPrice", "recommendationKey", "numberOfAnalystOpinions"):
         bundle["overview"].setdefault(field, None)

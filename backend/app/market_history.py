@@ -83,8 +83,7 @@ def period_bars(bars, interval):
     return groups
 
 
-def read_market_history(symbol, period, interval, name):
-    instrument = symbol.replace("-", ".")
+def read_market_history(symbol, period, interval, name, instrument):
     url = BASE + quote(instrument, safe="") + "/1d"
     now = datetime.now(NEW_YORK)
     months = MONTHS[period]
@@ -120,6 +119,7 @@ def read_market_history(symbol, period, interval, name):
     close = last["close"]
     fetched = time.time()
     source = {"source": url + "?" + urlencode(used_params), "provider": "Market History",
+              "providerSymbol": instrument,
               "quoteKind": "daily_close", "asOf": last["time"], "fetchedAt": iso(fetched),
               "period": period, "interval": interval, "chartFrom": bars[0]["time"], "chartThrough": last["time"]}
     if months > 24 or (used_params == preview and months > 3):

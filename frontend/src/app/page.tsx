@@ -2,8 +2,9 @@
 
 import React, { useState, useEffect } from "react";
 import TickerTape from "@/components/TickerTape";
-import PriceChart from "@/components/PriceChart";
+import PriceChart, { formatPrice } from "@/components/PriceChart";
 import AgentCommittee from "@/components/AgentCommittee";
+import AnalysisEvidence, { type AnalysisEvidenceData } from "@/components/AnalysisEvidence";
 import API_BASE_URL from "@/config";
 import {
   Terminal,
@@ -21,7 +22,39 @@ import {
   X
 } from "lucide-react";
 
-const DEFAULT_TICKERS = ["NVDA", "AAPL", "TSLA", "MSFT", "AMZN", "PLTR"];
+const DEFAULT_TICKERS = ["NVDA", "AAPL", "VOO", "QQQ", "TSM", "BRK.B"];
+
+interface AnalysisResult extends AnalysisEvidenceData {
+  analysisStatus: "complete" | "withheld";
+  overview: {
+    symbol: string;
+    name: string;
+    currency: string;
+    currentPrice: number;
+    change: number | null;
+    changePct: number | null;
+    dayHigh: number | null;
+    dayLow: number | null;
+    fiftyTwoWeekHigh: number | null;
+    fiftyTwoWeekLow: number | null;
+    isDbCached: boolean;
+    cacheAgeSeconds: number;
+  };
+  chartData: React.ComponentProps<typeof PriceChart>["chartData"];
+  news: { title: string; publisher: string; time: string; link: string }[];
+  fundamentalMetrics: { fiscalYearPE: number | null; annualDilutedEPS: number } | null;
+  committee: React.ComponentProps<typeof AgentCommittee>["committee"] | null;
+}
+
+interface HistoryLog {
+  id: number;
+  timeFormatted: string;
+  trustStatus: string;
+  score: number | null;
+  recommendation: string | null;
+  targetPrice: number | null;
+  expectedReturn: number | null;
+}
 
 export default function TerminalHome() {
   const [currentSymbol, setCurrentSymbol] = useState("NVDA");
@@ -30,7 +63,7 @@ export default function TerminalHome() {
 
   const [refreshCount, setRefreshCount] = useState(0);
   const [response, setResponse] = useState<{
-    key: string; data?: any; error?: string; latency?: number;
+    key: string; data?: AnalysisResult; error?: string; latency?: number;
   } | null>(null);
   const key = JSON.stringify([currentSymbol, period, refreshCount]);
   const active = response?.key === key ? response : null;
@@ -38,14 +71,14 @@ export default function TerminalHome() {
   const overview = data?.overview;
   const chartData = data?.chartData ?? [];
   const news = data?.news ?? [];
-  const committee = data?.analysisStatus === "complete" ? data.committee : null;
+  const committee = data?.analysisStatus === "complete" && !data.issues?.length ? data.committee : null;
   const loading = !active;
   const fetchLatency = active?.latency;
   const [currentTime, setCurrentTime] = useState("");
 
   // Watchlist & History state
   const [watchlist, setWatchlist] = useState<string[]>([]);
-  const [historyLogs, setHistoryLogs] = useState<any[]>([]);
+  const [historyLogs, setHistoryLogs] = useState<HistoryLog[]>([]);
   const [historySymbol, setHistorySymbol] = useState<string | null>(null);
 
   // Live Clock
@@ -69,20 +102,21 @@ export default function TerminalHome() {
   }, []);
 
   // Fetch Watchlist from SQLite
-  const loadWatchlist = async () => {
-    try {
-      const res = await fetch(`${API_BASE_URL}/api/market/watchlist`);
-      if (res.ok) {
-        const data = await res.json();
-        setWatchlist(data.symbols || []);
-      }
-    } catch (e) {
-      console.error("Failed to load watchlist", e);
-    }
-  };
-
   useEffect(() => {
+    const controller = new AbortController();
+    async function loadWatchlist() {
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/market/watchlist`, { signal: controller.signal });
+        if (res.ok) {
+          const data = await res.json();
+          if (!controller.signal.aborted) setWatchlist(data.symbols || []);
+        }
+      } catch (e) {
+        if (!controller.signal.aborted) console.error("Failed to load watchlist", e);
+      }
+    }
     loadWatchlist();
+    return () => controller.abort();
   }, []);
 
   useEffect(() => {
@@ -94,10 +128,22 @@ export default function TerminalHome() {
         const res = await fetch(`${API_BASE_URL}/api/analysis/deep-dive/${encodeURIComponent(currentSymbol)}?${params}`,
           { signal: controller.signal, cache: "no-store" });
         const body = await res.json();
-        if (!res.ok) throw new Error(body.detail?.message ?? "시세를 확인할 수 없습니다.");
-        if (!body.sources?.prices?.asOf || !body.sources?.listing?.source ||
+        if (!res.ok) {
+          const detail = body.detail;
+          const reason = detail?.message ?? "시세를 확인할 수 없습니다.";
+          if (res.status === 503 && detail?.listing?.name) {
+            const fallback = detail.fallback?.message;
+            const extra = fallback && fallback !== reason ? ` 대체 시세 · ${fallback}` : "";
+            throw new Error(`상장 확인 · ${detail.listing.name} — ${reason}${extra}`);
+          }
+          throw new Error(reason);
+        }
+        if (!body.sources?.prices?.asOf || !body.sources.prices.source || !body.sources?.listing?.source ||
             !["complete", "withheld"].includes(body.analysisStatus) ||
-            (body.analysisStatus === "complete" && (!body.sources.financials?.source || !body.sources.news?.source))) {
+            (body.analysisStatus === "complete" && (!body.sources.financials?.source || !body.sources.news?.source ||
+              !body.committee || (body.coverage && body.coverage.mode !== "full"))) ||
+            (body.fundMetrics && (!body.sources.fund?.filingUrl || !body.sources.fund?.source)) ||
+            (body.issuerMetrics && (!body.sources.financials?.filingUrl || !body.sources.financials?.source))) {
           throw new Error("데이터 출처를 확인할 수 없습니다.");
         }
         if (!controller.signal.aborted) setResponse({ key, data: body, latency: Math.round(performance.now() - start) });
@@ -153,7 +199,7 @@ export default function TerminalHome() {
     }
   };
 
-  const isUp = overview ? overview.change >= 0 : true;
+  const isUp = (overview?.change ?? 0) >= 0;
   const isInWatchlist = watchlist.includes(currentSymbol);
 
   return (
@@ -196,7 +242,8 @@ export default function TerminalHome() {
               type="text"
               value={inputSymbol}
               onChange={(e) => setInputSymbol(e.target.value)}
-              placeholder="ENTER U.S. TICKER (e.g. NVDA, AAPL) <GO>"
+              aria-label="미국 상장 종목 티커"
+              placeholder="미국 티커 검색"
               className="w-full bg-[#121624] border border-[#232a40] focus:border-[#ff9900] focus:outline-none rounded pl-8 pr-16 py-1.5 text-xs text-white uppercase placeholder-gray-500 font-mono"
             />
             <button
@@ -257,18 +304,15 @@ export default function TerminalHome() {
           {data.sources.prices.limitedHistory && <span>무료 대체 차트 · {data.sources.prices.chartFrom} ~ {data.sources.prices.chartThrough}</span>}
           {data.sources.prices.awaitingLatestBar && <span>최근 완전한 일봉 · {data.sources.prices.chartThrough ?? "없음"}</span>}
           {data.sources.prices.lastBarCloseSource && <span>최신 일봉 종가 · 정규장 마감 체결가</span>}
-          {data.sources.financials && <a href={data.sources.financials.filingUrl} target="_blank" rel="noreferrer">
-            SEC 10-K · 회계연도 말 {data.sources.financials.asOf}
-          </a>}
         </div>
       )}
       {/* 3. Ticker Overview Headline Card */}
-      {overview && (
+      {data && overview && (
         <section className="bg-[#0c0f1a] border-b border-[#1b2133] px-4 py-2.5 font-mono">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center space-x-4">
               <div>
-                <div className="flex items-center space-x-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <h1 className="text-2xl font-black text-white tracking-tight flex items-center space-x-2">
                     <span>{overview.symbol}</span>
                     <button
@@ -281,11 +325,12 @@ export default function TerminalHome() {
                       <Star className={`w-4 h-4 ${isInWatchlist ? "fill-[#ff9900]" : ""}`} />
                     </button>
                   </h1>
-                  <span className="text-xs text-gray-400 font-normal">
+                  {data.coverage && <span className="text-xs text-[#ff9900]">{data.coverage.securityLabel}</span>}
+                  <span className="text-xs text-gray-400 font-normal" title={data.sources.listing.name}>
                     {overview.name}
                   </span>
                   <span className="text-[10px] bg-[#1a2033] text-gray-300 px-2 py-0.5 rounded border border-[#2c3552]">
-                    USD · {data.sources.prices.asOf}
+                    {overview.currency} · {data.sources.prices.asOf}
                   </span>
 
                   {/* DB Cache Badge */}
@@ -297,11 +342,11 @@ export default function TerminalHome() {
                   )}
                 </div>
 
-                <div className="flex items-baseline space-x-3 mt-1">
+                <div className="flex flex-wrap items-baseline gap-x-3 mt-1">
                   <span className="text-3xl font-black text-white">
-                    ${overview.currentPrice?.toFixed(2)}
+                    ${formatPrice(overview.currentPrice)}
                   </span>
-                  {overview.change != null && <span
+                  {overview.change != null && overview.changePct != null && <span
                     className={`flex items-center space-x-1 font-bold text-sm ${
                       isUp ? "text-[#00ff66]" : "text-[#ff3344]"
                     }`}
@@ -309,8 +354,8 @@ export default function TerminalHome() {
                     {isUp ? <TrendingUp className="w-4 h-4" /> : <TrendingDown className="w-4 h-4" />}
                     <span>
                       {isUp ? "+" : ""}
-                      {overview.change?.toFixed(2)} ({isUp ? "+" : ""}
-                      {overview.changePct?.toFixed(2)}%)
+                      {formatPrice(overview.change)} ({isUp ? "+" : ""}
+                      {overview.changePct.toFixed(2)}%)
                     </span>
                   </span>}
                 </div>
@@ -319,38 +364,32 @@ export default function TerminalHome() {
 
             {/* Quick Metrics Bar & Actions */}
             <div className="flex items-center space-x-6">
-              <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-x-6 gap-y-2 text-xs">
-                <div>
-                  <span className="text-gray-500 block text-[10px]">MARKET CAP</span>
-                  <span className="text-white font-bold">
-                    {overview.marketCap ? `$${(overview.marketCap / 1e12).toFixed(2)}T` : "N/A"}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-gray-500 block text-[10px]">P/E (last fiscal year)</span>
-                  <span className="text-white font-bold">{data.fundamentalMetrics?.fiscalYearPE != null ? `${data.fundamentalMetrics.fiscalYearPE}x` : "N/A"}</span>
-                </div>
-                <div>
-                  <span className="text-gray-500 block text-[10px]">FY REVENUE GROWTH</span>
-                  <span className="text-white font-bold">{data.fundamentalMetrics ? `${data.fundamentalMetrics.revenueGrowth}%` : "N/A"}</span>
-                </div>
-                <div>
-                  <span className="text-gray-500 block text-[10px]">FY NET MARGIN</span>
-                  <span className="text-white font-bold">{data.fundamentalMetrics ? `${data.fundamentalMetrics.profitMargins}%` : "N/A"}</span>
-                </div>
-                <div>
-                  <span className="text-gray-500 block text-[10px]">52W HIGH / LOW</span>
-                  <span className="text-white font-bold">
-                    {overview.fiftyTwoWeekHigh ?? "N/A"} / {overview.fiftyTwoWeekLow ?? "N/A"}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-gray-500 block text-[10px]">FY DILUTED EPS</span>
-                  <span className="text-[#ff9900] font-bold">
-                    {data.fundamentalMetrics?.annualDilutedEPS ?? "N/A"}
-                  </span>
-                </div>
-              </div>
+              <dl className="flex flex-wrap gap-x-6 gap-y-2 text-xs">
+                {overview.dayHigh != null && overview.dayLow != null && (
+                  <div>
+                    <dt className="text-gray-400 text-[10px]">DAY HIGH / LOW</dt>
+                    <dd className="text-white font-bold">{overview.dayHigh} / {overview.dayLow}</dd>
+                  </div>
+                )}
+                {overview.fiftyTwoWeekHigh != null && overview.fiftyTwoWeekLow != null && (
+                  <div>
+                    <dt className="text-gray-400 text-[10px]">52W HIGH / LOW</dt>
+                    <dd className="text-white font-bold">{overview.fiftyTwoWeekHigh} / {overview.fiftyTwoWeekLow}</dd>
+                  </div>
+                )}
+                {data.fundamentalMetrics?.fiscalYearPE != null && (
+                  <div>
+                    <dt className="text-gray-400 text-[10px]">P/E (last fiscal year)</dt>
+                    <dd className="text-white font-bold">{data.fundamentalMetrics.fiscalYearPE}x</dd>
+                  </div>
+                )}
+                {data.fundamentalMetrics?.annualDilutedEPS != null && (
+                  <div>
+                    <dt className="text-gray-400 text-[10px]">FY DILUTED EPS</dt>
+                    <dd className="text-[#ff9900] font-bold">{data.fundamentalMetrics.annualDilutedEPS} USD</dd>
+                  </div>
+                )}
+              </dl>
 
               {/* Force Refresh & History Buttons */}
               <div className="flex items-center space-x-2 pl-4 border-l border-[#1b2133]">
@@ -372,18 +411,20 @@ export default function TerminalHome() {
       {/* 4. Main Body: Left (Chart & News) + Right (AI Committee Panel) */}
       <main className="flex-1 p-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
         {/* Left Column (7 cols): Interactive Chart & News */}
-        <div className="lg:col-span-7 flex flex-col space-y-4">
-          <div className="flex-1 min-h-[420px]">
+        <div className="contents lg:col-span-7 lg:flex lg:flex-col lg:gap-4">
+          <div className={chartData.length === 1 ? "" : "flex-1 min-h-[420px]"}>
             <PriceChart
-              symbol={currentSymbol}
+              symbol={overview?.symbol ?? currentSymbol}
               chartData={chartData}
               onPeriodChange={(newPeriod) => { setRefreshCount(0); setPeriod(newPeriod); }}
               currentPeriod={period}
             />
           </div>
 
+          {data && committee && <AnalysisEvidence data={data} />}
+
           {/* Live News Feed Card */}
-          <div className="bg-[#0e111a] border border-[#1e2335] rounded-lg p-4 font-mono">
+          <div className="order-last bg-[#0e111a] border border-[#1e2335] rounded-lg p-4 font-mono">
             <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#1c2132]">
               <div className="flex items-center space-x-2 text-sm font-bold text-white">
                 <Globe className="w-4 h-4 text-[#ff9900]" />
@@ -394,7 +435,7 @@ export default function TerminalHome() {
 
             <div className="space-y-2 max-h-[200px] overflow-y-auto pr-1">
               {!loading && !news.length && <p className="text-xs text-gray-400">확인된 기사가 없습니다.</p>}
-              {news.map((item: any, idx: number) => (
+              {news.map((item, idx) => (
                 <div
                   key={idx}
                   className="bg-[#090b12] hover:bg-[#121625] transition-colors p-2 rounded border border-[#1a1f2e] flex items-start justify-between gap-3 text-xs"
@@ -430,20 +471,18 @@ export default function TerminalHome() {
               <Loader2 className="w-10 h-10 text-[#ff9900] animate-spin" />
               <div>
                 <h3 className="text-base font-bold text-white font-mono">
-                  AI INVESTMENT COMMITTEE CONVENING...
+                  {currentSymbol} · 분석 자료 조회 중
                 </h3>
                 <p className="text-xs text-gray-400 font-mono mt-1">
-                  Parsing Wilder RSI, DCF Intrinsic Model & Risk Management
+                  종목 유형과 이용 가능한 시세 및 공시를 확인하고 있습니다.
                 </p>
               </div>
             </div>
           ) : committee ? (
             <AgentCommittee committee={committee} />
-          ) : (
-            <div className="text-center p-8 text-gray-500 font-mono">
-              {data?.issues?.length ? (<><strong>투자 의견 보류</strong>{data.issues.map((issue: { code: string; message: string; component?: string }, i: number) => <p key={i} className="mt-2">{issue.component === "news" ? "뉴스 · " : issue.component === "financials" ? "재무 · " : ""}{issue.message}</p>)}</>) : "투자 의견이 없습니다."}
-            </div>
-          )}
+          ) : data ? (
+            <AnalysisEvidence data={data} />
+          ) : null}
         </div>
       </main>
 
@@ -499,7 +538,7 @@ export default function TerminalHome() {
         <div className="flex items-center space-x-4">
           <span className="text-[#ff9900] font-bold">● SYSTEM OPERATIONAL</span>
           <span>STORAGE: SQLite 3 PERSISTENT CACHE</span>
-          <span>ENGINE: WILDER'S RSI & 2-STAGE DCF GORDON</span>
+          <span>ENGINE: WILDER&apos;S RSI &amp; 2-STAGE DCF GORDON</span>
         </div>
         <div className="text-gray-400">
           PROJECT APEX TERMINAL // NEXT-GEN AI BLOOMBERG

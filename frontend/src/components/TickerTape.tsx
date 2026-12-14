@@ -19,25 +19,25 @@ export default function TickerTape() {
   const [indices, setIndices] = useState<IndexItem[]>([]);
   const [loading, setLoading] = useState(true);
 
-  const fetchIndices = async () => {
-    try {
-      const res = await fetch(`${API_BASE_URL}/api/market/indices`);
-      if (!res.ok) throw new Error("Market data unavailable");
-      const data: IndexItem[] = await res.json();
-      setIndices(data.filter(item => item.source && item.asOf));
-    } catch (e) {
-      setIndices([]);
-      console.error("Failed to load ticker tape", e);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const fetchIndices = React.useCallback(() => {
+    fetch(`${API_BASE_URL}/api/market/indices`)
+      .then(res => {
+        if (!res.ok) throw new Error("Market data unavailable");
+        return res.json();
+      })
+      .then((data: IndexItem[]) => setIndices(data.filter(item => item.source && item.asOf)))
+      .catch(e => {
+        setIndices([]);
+        console.error("Failed to load ticker tape", e);
+      })
+      .finally(() => setLoading(false));
+  }, []);
 
   useEffect(() => {
     fetchIndices();
     const interval = setInterval(fetchIndices, 30000);
     return () => clearInterval(interval);
-  }, []);
+  }, [fetchIndices]);
 
   return (
     <div className="w-full bg-[#0d0f17] border-b border-[#1f2433] px-3 py-1.5 flex items-center justify-between text-xs font-mono overflow-x-auto no-scrollbar">
